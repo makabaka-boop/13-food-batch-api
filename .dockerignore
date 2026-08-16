@@ -1,0 +1,30 @@
+# Build artifacts
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/foodbatch
+/bin/
+/dist/
+# Test / coverage
+*.test
+*.out
+coverage.txt
+# Local env & caches
+.env
+.env.local
+vendor/
+.git/
+.gitignore
+.DS_Store
+# Editor
+.vscode/
+.idea/
+.git
+.gitignore
+foodbatch
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
