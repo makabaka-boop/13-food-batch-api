@@ -1,6 +1,9 @@
 package model
+
 import "strings"
+
 type Unit string
+
 const (
 	UnitPiece  Unit = "个"
 	UnitBox    Unit = "箱"
@@ -11,7 +14,9 @@ const (
 	UnitGram   Unit = "克"
 	UnitLiter  Unit = "升"
 )
+
 var AllowedUnits = []Unit{UnitPiece, UnitBox, UnitBottle, UnitBag, UnitPack, UnitKg, UnitGram, UnitLiter}
+
 func IsValidUnit(u Unit) bool {
 	for _, a := range AllowedUnits {
 		if a == u {
@@ -20,30 +25,42 @@ func IsValidUnit(u Unit) bool {
 	}
 	return false
 }
+
 type FlowType string
+
 const (
 	FlowInbound   FlowType = "inbound"    // 入库
 	FlowOutbound  FlowType = "outbound"   // 出库
 	FlowSpoilage  FlowType = "spoilage"   // 报损
 	FlowAdjustIn  FlowType = "adjust_in"  // 盘盈
 	FlowAdjustOut FlowType = "adjust_out" // 盘亏
+	FlowCountIn   FlowType = "inventory_count_in"
+	FlowCountOut  FlowType = "inventory_count_out"
 )
+
 func (f FlowType) IsOutflow() bool {
-	return f == FlowOutbound || f == FlowSpoilage || f == FlowAdjustOut
+	return f == FlowOutbound || f == FlowSpoilage || f == FlowAdjustOut || f == FlowCountOut
 }
+
 type BatchStatus string
+
 const (
 	StatusNormal   BatchStatus = "normal"   // 有库存且未临期
 	StatusExpiring BatchStatus = "expiring" // 有库存且7日内到期
 	StatusExpired  BatchStatus = "expired"  // 有库存且已过期
 	StatusDepleted BatchStatus = "depleted" // 已清空
 )
+
 type AuditAction string
+
 const (
 	AuditCreate AuditAction = "create"
 	AuditUpdate AuditAction = "update"
 	AuditDelete AuditAction = "delete"
+	AuditSubmit AuditAction = "submit"
+	AuditVoid   AuditAction = "void"
 )
+
 type Category struct {
 	ID          int64   `json:"id"`
 	Name        string  `json:"name"`
@@ -141,6 +158,7 @@ type SupplierRank struct {
 	InboundQuantity int64  `json:"inbound_quantity"`
 	InboundCount    int64  `json:"inbound_count"`
 }
+
 func ComputeBatchStatus(qty int, expiry, today, todayPlus7 string) BatchStatus {
 	switch {
 	case qty <= 0:
@@ -153,6 +171,7 @@ func ComputeBatchStatus(qty int, expiry, today, todayPlus7 string) BatchStatus {
 		return StatusNormal
 	}
 }
+
 type CreateCategoryInput struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
@@ -254,12 +273,14 @@ type PageQuery struct {
 	Page     int // 1-based
 	PageSize int
 }
+
 func (p PageQuery) Offset() int {
 	if p.Page < 1 {
 		p.Page = 1
 	}
 	return (p.Page - 1) * p.PageSize
 }
+
 type ListResult[T any] struct {
 	Items []T   `json:"items"`
 	Total int64 `json:"total"`
@@ -291,7 +312,73 @@ type FlowFilter struct {
 	DateFrom  string
 	DateTo    string
 }
+type CountStatus string
+
+const (
+	CountPending   CountStatus = "pending"
+	CountSubmitted CountStatus = "submitted"
+	CountVoided    CountStatus = "voided"
+)
+
+type InventoryCountTask struct {
+	ID          int64       `json:"id"`
+	TaskNo      string      `json:"task_no"`
+	LocationID  int64       `json:"location_id"`
+	SnapshotAt  string      `json:"snapshot_at"`
+	Operator    string      `json:"operator"`
+	Status      CountStatus `json:"status"`
+	CreatedAt   string      `json:"created_at"`
+	UpdatedAt   string      `json:"updated_at"`
+	SubmittedAt *string     `json:"submitted_at,omitempty"`
+	VoidedAt    *string     `json:"voided_at,omitempty"`
+}
+type InventoryCountItem struct {
+	ID             int64  `json:"id"`
+	TaskID         int64  `json:"task_id"`
+	BatchID        int64  `json:"batch_id"`
+	ProductID      int64  `json:"product_id"`
+	BatchNo        string `json:"batch_no"`
+	BookQuantity   int    `json:"book_quantity"`
+	ActualQuantity *int   `json:"actual_quantity,omitempty"`
+	Difference     *int   `json:"difference,omitempty"`
+	Remark         string `json:"remark"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
+}
+type InventoryCountDetail struct {
+	InventoryCountTask
+	LocationCode string                `json:"location_code"`
+	LocationName string                `json:"location_name"`
+	Items        []*InventoryCountItem `json:"items"`
+}
+type CreateInventoryCountInput struct {
+	LocationID int64  `json:"location_id"`
+	Operator   string `json:"operator"`
+}
+type RecordInventoryCountInput struct {
+	ActualQuantity int    `json:"actual_quantity"`
+	Remark         string `json:"remark"`
+	Operator       string `json:"operator"`
+}
+type InventoryCountFilter struct {
+	PageQuery
+	LocationID *int64
+	Status     CountStatus
+	DateFrom   string
+	DateTo     string
+}
+type InventoryCountDifferenceSummary struct {
+	LocationID    int64  `json:"location_id"`
+	LocationCode  string `json:"location_code"`
+	LocationName  string `json:"location_name"`
+	CountDate     string `json:"count_date"`
+	TaskCount     int64  `json:"task_count"`
+	GainQuantity  int64  `json:"gain_quantity"`
+	LossQuantity  int64  `json:"loss_quantity"`
+	NetDifference int64  `json:"net_difference"`
+}
 type ErrorCode string
+
 const (
 	CodeInvalid           ErrorCode = "INVALID_INPUT"      // 400
 	CodeNotFound          ErrorCode = "NOT_FOUND"          // 404
@@ -299,13 +386,17 @@ const (
 	CodeInsufficientStock ErrorCode = "INSUFFICIENT_STOCK" // 409
 	CodeExpiredBatch      ErrorCode = "EXPIRED_BATCH"      // 409
 	CodeNotEmpty          ErrorCode = "NOT_EMPTY"          // 409
+	CodeCountLocked       ErrorCode = "COUNT_TASK_LOCKED"  // 409
+	CodeCountIncomplete   ErrorCode = "COUNT_INCOMPLETE"   // 409
 	CodeInternal          ErrorCode = "INTERNAL_ERROR"     // 500
 )
+
 type BizError struct {
 	Code    ErrorCode
 	Message string
 	Details map[string]any
 }
+
 func (e *BizError) Error() string { return e.Message }
 func NewBizError(code ErrorCode, msg string, details map[string]any) *BizError {
 	return &BizError{Code: code, Message: msg, Details: details}

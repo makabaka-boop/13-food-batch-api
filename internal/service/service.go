@@ -1,17 +1,21 @@
 package service
+
 import (
 	"context"
+	"database/sql"
 	"fmt"
-	"sync/atomic"
-	"time"
 	"foodbatch/internal/model"
 	"foodbatch/internal/store"
+	"sync/atomic"
+	"time"
 )
+
 type Service struct {
 	store  *store.Store
 	now    func() time.Time
 	refSeq atomic.Int64
 }
+
 func New(s *store.Store) *Service { return &Service{store: s, now: time.Now} }
 func (s *Service) WithClock(now func() time.Time) *Service {
 	return &Service{store: s.store, now: now}
@@ -591,6 +595,164 @@ func (s *Service) Spoilage(ctx context.Context, in model.SpoilageInput) (*model.
 	})
 	return flow, err
 }
+func (s *Service) CreateInventoryCount(ctx context.Context, in model.CreateInventoryCountInput) (*model.InventoryCountDetail, error) {
+	in.Operator = model.Normalize(in.Operator)
+	if in.LocationID <= 0 || in.Operator == "" {
+		return nil, model.ErrInvalid("仓位和操作人不能为空", nil)
+	}
+	if _, err := s.store.GetLocation(ctx, in.LocationID); err != nil {
+		return nil, countNotFound(err, "location", in.LocationID)
+	}
+	now := s.nowDT()
+	task := &model.InventoryCountTask{TaskNo: s.newRefNo("COUNT"), LocationID: in.LocationID, SnapshotAt: now,
+		Operator: in.Operator, Status: model.CountPending, CreatedAt: now, UpdatedAt: now}
+	err := s.store.InTx(ctx, func(tx *store.Store) error {
+		batches, err := tx.ListLocationBatches(ctx, in.LocationID)
+		if err != nil {
+			return err
+		}
+		if err := tx.CreateCountTask(ctx, task); err != nil {
+			return err
+		}
+		for _, b := range batches {
+			item := &model.InventoryCountItem{TaskID: task.ID, BatchID: b.ID, ProductID: b.ProductID,
+				BatchNo: b.BatchNo, BookQuantity: b.Quantity, CreatedAt: now, UpdatedAt: now}
+			if err := tx.CreateCountItem(ctx, item); err != nil {
+				return err
+			}
+		}
+		return s.countAudit(tx, ctx, task.ID, string(model.AuditCreate), "status", "", string(model.CountPending), in.Operator)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.GetInventoryCount(ctx, task.ID)
+}
+func (s *Service) GetInventoryCount(ctx context.Context, id int64) (*model.InventoryCountDetail, error) {
+	d, err := s.store.GetCountDetail(ctx, id)
+	return d, countNotFound(err, "inventory_count_task", id)
+}
+func (s *Service) ListInventoryCounts(ctx context.Context, f model.InventoryCountFilter) ([]*model.InventoryCountDetail, int64, error) {
+	return s.store.ListCountTasks(ctx, f)
+}
+func (s *Service) RecordInventoryCount(ctx context.Context, taskID, itemID int64, in model.RecordInventoryCountInput) (*model.InventoryCountDetail, error) {
+	in.Operator = model.Normalize(in.Operator)
+	in.Remark = model.Normalize(in.Remark)
+	if in.ActualQuantity < 0 {
+		return nil, model.ErrInvalid("实际数量不得为负", nil)
+	}
+	if in.Operator == "" {
+		return nil, model.ErrInvalid("操作人不能为空", nil)
+	}
+	err := s.store.InTx(ctx, func(tx *store.Store) error {
+		task, err := tx.GetCountTaskForUpdate(ctx, taskID)
+		if err != nil {
+			return countNotFound(err, "inventory_count_task", taskID)
+		}
+		if task.Status != model.CountPending {
+			return model.NewBizError(model.CodeCountLocked, "已提交或作废任务不得录入", nil)
+		}
+		item, err := tx.GetCountItem(ctx, taskID, itemID)
+		if err != nil {
+			return countNotFound(err, "inventory_count_item", itemID)
+		}
+		old := ""
+		if item.ActualQuantity != nil {
+			old = fmt.Sprint(*item.ActualQuantity)
+		}
+		if err := tx.SetCountItemActual(ctx, taskID, itemID, in.ActualQuantity, in.Remark, s.nowDT()); err != nil {
+			return err
+		}
+		return s.countAudit(tx, ctx, taskID, string(model.AuditUpdate), "item."+itoa(itemID)+".actual_quantity", old, fmt.Sprint(in.ActualQuantity), in.Operator)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.GetInventoryCount(ctx, taskID)
+}
+func (s *Service) SubmitInventoryCount(ctx context.Context, id int64, operator string) (*model.InventoryCountDetail, error) {
+	operator = model.Normalize(operator)
+	if operator == "" {
+		return nil, model.ErrInvalid("操作人不能为空", nil)
+	}
+	err := s.store.InTx(ctx, func(tx *store.Store) error {
+		task, err := tx.GetCountTaskForUpdate(ctx, id)
+		if err != nil {
+			return countNotFound(err, "inventory_count_task", id)
+		}
+		if task.Status != model.CountPending {
+			return model.NewBizError(model.CodeCountLocked, "盘点任务已提交或作废", nil)
+		}
+		items, err := tx.ListCountItems(ctx, id)
+		if err != nil {
+			return err
+		}
+		for _, item := range items {
+			if item.ActualQuantity == nil {
+				return model.NewBizError(model.CodeCountIncomplete, "全部盘点明细录入后方可提交", map[string]any{"item_id": item.ID})
+			}
+		}
+		now := s.nowDT()
+		for _, item := range items {
+			batch, err := tx.GetBatchForUpdate(ctx, item.BatchID)
+			if err != nil {
+				return countNotFound(err, "batch", item.BatchID)
+			}
+			actual := *item.ActualQuantity
+			difference := actual - item.BookQuantity
+			if err := tx.SetCountItemDifference(ctx, item.ID, difference, now); err != nil {
+				return err
+			}
+			if actual != batch.Quantity {
+				flowType, qty := model.FlowCountIn, actual-batch.Quantity
+				if qty < 0 {
+					flowType, qty = model.FlowCountOut, -qty
+				}
+				if err := tx.SetBatchQuantity(ctx, batch.ID, actual, now); err != nil {
+					return err
+				}
+				if err := tx.CreateFlow(ctx, &model.Flow{BatchID: batch.ID, ProductID: batch.ProductID, FlowType: flowType,
+					Quantity: qty, BalanceAfter: actual, Reason: "库存盘点调整", Operator: operator, RefNo: task.TaskNo, CreatedAt: now}); err != nil {
+					return err
+				}
+			}
+		}
+		if err := tx.UpdateCountTaskStatus(ctx, id, model.CountSubmitted, now); err != nil {
+			return err
+		}
+		return s.countAudit(tx, ctx, id, string(model.AuditSubmit), "status", string(model.CountPending), string(model.CountSubmitted), operator)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.GetInventoryCount(ctx, id)
+}
+func (s *Service) VoidInventoryCount(ctx context.Context, id int64, operator string) (*model.InventoryCountDetail, error) {
+	operator = model.Normalize(operator)
+	if operator == "" {
+		return nil, model.ErrInvalid("操作人不能为空", nil)
+	}
+	err := s.store.InTx(ctx, func(tx *store.Store) error {
+		task, err := tx.GetCountTaskForUpdate(ctx, id)
+		if err != nil {
+			return countNotFound(err, "inventory_count_task", id)
+		}
+		if task.Status != model.CountPending {
+			return model.NewBizError(model.CodeCountLocked, "已提交或作废任务不可再次作废", nil)
+		}
+		if err := tx.UpdateCountTaskStatus(ctx, id, model.CountVoided, s.nowDT()); err != nil {
+			return err
+		}
+		return s.countAudit(tx, ctx, id, string(model.AuditVoid), "status", string(model.CountPending), string(model.CountVoided), operator)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.GetInventoryCount(ctx, id)
+}
+func (s *Service) InventoryCountDifferenceSummary(ctx context.Context, locationID *int64, from, to string) ([]*model.InventoryCountDifferenceSummary, error) {
+	return s.store.CountDifferenceSummary(ctx, locationID, from, to)
+}
 func (s *Service) ExpiringSoon(ctx context.Context, days int) ([]*model.BatchDetail, error) {
 	if days <= 0 {
 		days = 7
@@ -616,7 +778,9 @@ func (s *Service) ListAudit(ctx context.Context, entityType string, entityID int
 	return s.store.ListAudit(ctx, entityType, entityID)
 }
 func (s *Service) PingDB(ctx context.Context) error { return s.store.Ping(ctx) }
+
 type fieldDiff struct{ Field, Old, New string }
+
 func (s *Service) auditOn(st *store.Store, ctx context.Context, entityType string, entityID int64, operator string, diffs []fieldDiff) error {
 	for _, d := range diffs {
 		if d.Old == d.New {
@@ -629,6 +793,16 @@ func (s *Service) auditOn(st *store.Store, ctx context.Context, entityType strin
 		}
 	}
 	return nil
+}
+func (s *Service) countAudit(st *store.Store, ctx context.Context, entityID int64, action, field, oldValue, newValue, operator string) error {
+	return st.CreateAudit(ctx, &model.AuditLog{EntityType: "inventory_count", EntityID: entityID, Action: action,
+		Field: field, OldValue: oldValue, NewValue: newValue, Operator: operator, CreatedAt: s.nowDT()})
+}
+func countNotFound(err error, entity string, id int64) error {
+	if err == sql.ErrNoRows {
+		return model.ErrNotFound(entity, id)
+	}
+	return err
 }
 func (s *Service) requireProduct(ctx context.Context, id int64) error {
 	if _, err := s.store.GetProduct(ctx, id); err != nil {

@@ -1,13 +1,16 @@
 package server
+
 import (
 	"context"
-	"net/http"
 	"foodbatch/internal/model"
 	"foodbatch/internal/service"
+	"net/http"
 )
+
 type Handler struct {
 	svc *service.Service
 }
+
 func NewHandler(svc *service.Service) *Handler { return &Handler{svc: svc} }
 func createHandler[In any, Out any](fn func(context.Context, In, string) (Out, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -183,6 +186,96 @@ func (h *Handler) ListFlows(w http.ResponseWriter, r *http.Request) {
 	}
 	writePaged(w, items, total, page, size)
 }
+func (h *Handler) CreateInventoryCount(w http.ResponseWriter, r *http.Request) {
+	var in model.CreateInventoryCountInput
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if in.Operator == "" {
+		in.Operator = operator(r)
+	}
+	task, err := h.svc.CreateInventoryCount(r.Context(), in)
+	if err != nil {
+		writeError(w, logger, err)
+		return
+	}
+	writeOKCreated(w, task)
+}
+func (h *Handler) GetInventoryCount(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	task, err := h.svc.GetInventoryCount(r.Context(), id)
+	if err != nil {
+		writeError(w, logger, err)
+		return
+	}
+	writeOK(w, task)
+}
+func (h *Handler) ListInventoryCounts(w http.ResponseWriter, r *http.Request) {
+	page, size := parsePage(r)
+	q := r.URL.Query()
+	items, total, err := h.svc.ListInventoryCounts(r.Context(), model.InventoryCountFilter{
+		PageQuery: model.PageQuery{Page: page, PageSize: size}, LocationID: queryInt64Ptr(r, "location_id"),
+		Status: model.CountStatus(q.Get("status")), DateFrom: q.Get("date_from"), DateTo: q.Get("date_to"),
+	})
+	if err != nil {
+		writeError(w, logger, err)
+		return
+	}
+	writePaged(w, items, total, page, size)
+}
+func (h *Handler) RecordInventoryCount(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	itemID, ok := parseID(w, r, "item_id")
+	if !ok {
+		return
+	}
+	var in model.RecordInventoryCountInput
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if in.Operator == "" {
+		in.Operator = operator(r)
+	}
+	task, err := h.svc.RecordInventoryCount(r.Context(), id, itemID, in)
+	if err != nil {
+		writeError(w, logger, err)
+		return
+	}
+	writeOK(w, task)
+}
+func (h *Handler) SubmitInventoryCount(w http.ResponseWriter, r *http.Request) {
+	h.inventoryCountAction(w, r, h.svc.SubmitInventoryCount)
+}
+func (h *Handler) VoidInventoryCount(w http.ResponseWriter, r *http.Request) {
+	h.inventoryCountAction(w, r, h.svc.VoidInventoryCount)
+}
+func (h *Handler) inventoryCountAction(w http.ResponseWriter, r *http.Request, fn func(context.Context, int64, string) (*model.InventoryCountDetail, error)) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	var body struct {
+		Operator string `json:"operator"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if body.Operator == "" {
+		body.Operator = operator(r)
+	}
+	task, err := fn(r.Context(), id, body.Operator)
+	if err != nil {
+		writeError(w, logger, err)
+		return
+	}
+	writeOK(w, task)
+}
 func (h *Handler) ListAudit(w http.ResponseWriter, r *http.Request) {
 	entityType := r.URL.Query().Get("entity_type")
 	entityID := queryInt64Ptr(r, "entity_id")
@@ -230,6 +323,14 @@ func (h *Handler) ReportCategorySummary(w http.ResponseWriter, r *http.Request) 
 }
 func (h *Handler) ReportSupplierRanking(w http.ResponseWriter, r *http.Request) {
 	items, err := h.svc.SupplierRanking(r.Context(), r.URL.Query().Get("from"), r.URL.Query().Get("to"), queryInt(r, "limit", 10))
+	if err != nil {
+		writeError(w, logger, err)
+		return
+	}
+	writeOK(w, items)
+}
+func (h *Handler) ReportInventoryCountDifferences(w http.ResponseWriter, r *http.Request) {
+	items, err := h.svc.InventoryCountDifferenceSummary(r.Context(), queryInt64Ptr(r, "location_id"), r.URL.Query().Get("date_from"), r.URL.Query().Get("date_to"))
 	if err != nil {
 		writeError(w, logger, err)
 		return

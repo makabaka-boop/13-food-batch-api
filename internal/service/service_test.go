@@ -1,18 +1,21 @@
 package service
+
 import (
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
-	"sync/atomic"
-	"testing"
-	"time"
 	"foodbatch/internal/model"
 	"foodbatch/internal/store"
 	_ "modernc.org/sqlite" // pure-Go sqlite driver for in-memory tests
+	"sync/atomic"
+	"testing"
+	"time"
 )
+
 var fixedNow = func() time.Time { return time.Date(2026, 8, 16, 12, 0, 0, 0, time.UTC) }
 var testDBSeq atomic.Int64
+
 func newTestService(t *testing.T) (*Service, *store.Store) {
 	t.Helper()
 	n := testDBSeq.Add(1)
@@ -248,7 +251,7 @@ func TestBatchListFilterAndStatus(t *testing.T) {
 	svc, _ := newTestService(t)
 	ctx := context.Background()
 	_, supID, locID, prodID := seed(t, svc)
-	inbound(t, svc, prodID, locID, supID, "EXP", "2026-07-01", "2026-08-10", 5) // expired
+	inbound(t, svc, prodID, locID, supID, "EXP", "2026-07-01", "2026-08-10", 5)  // expired
 	inbound(t, svc, prodID, locID, supID, "SOON", "2026-08-01", "2026-08-20", 5) // expiring
 	bSoon := inbound(t, svc, prodID, locID, supID, "ZERO", "2026-08-01", "2026-08-20", 3)
 	_, _ = svc.Spoilage(ctx, model.SpoilageInput{BatchID: bSoon.ID, Quantity: 3, Reason: "x", Operator: "o"})
@@ -266,6 +269,71 @@ func TestBatchListFilterAndStatus(t *testing.T) {
 	mustNoErr(t, "list sorted", err)
 	if len(items) < 2 || items[0].ExpiryDate > items[1].ExpiryDate {
 		t.Fatalf("expiry asc sort wrong: %+v", items)
+	}
+}
+func TestInventoryCountSnapshotAndSubmit(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	_, supID, locID, prodID := seed(t, svc)
+	b := inbound(t, svc, prodID, locID, supID, "COUNT-1", "2026-08-01", "2026-09-01", 10)
+	task, err := svc.CreateInventoryCount(ctx, model.CreateInventoryCountInput{LocationID: locID, Operator: "leader"})
+	mustNoErr(t, "create count", err)
+	if len(task.Items) != 1 || task.Items[0].BookQuantity != 10 {
+		t.Fatalf("snapshot mismatch: %+v", task.Items)
+	}
+	inbound(t, svc, prodID, locID, supID, "COUNT-NEW", "2026-08-02", "2026-09-02", 4)
+	task, err = svc.GetInventoryCount(ctx, task.ID)
+	mustNoErr(t, "get snapshot", err)
+	if len(task.Items) != 1 {
+		t.Fatalf("new batch entered old task: %+v", task.Items)
+	}
+	_, err = svc.SubmitInventoryCount(ctx, task.ID, "leader")
+	mustErrCode(t, "submit incomplete", err, model.CodeCountIncomplete)
+	_, err = svc.Adjust(ctx, model.AdjustInput{BatchID: b.ID, Delta: -3, Reason: "期间出库修正", Operator: "ops"})
+	mustNoErr(t, "change current stock", err)
+	task, err = svc.RecordInventoryCount(ctx, task.ID, task.Items[0].ID, model.RecordInventoryCountInput{ActualQuantity: 8, Remark: "复核", Operator: "counter"})
+	mustNoErr(t, "record actual", err)
+	task, err = svc.SubmitInventoryCount(ctx, task.ID, "leader")
+	mustNoErr(t, "submit count", err)
+	if task.Status != model.CountSubmitted || task.Items[0].Difference == nil || *task.Items[0].Difference != -2 {
+		t.Fatalf("submitted task mismatch: %+v", task)
+	}
+	if got, _ := svc.GetBatch(ctx, b.ID); got.Quantity != 8 {
+		t.Fatalf("batch should reconcile to 8, got %d", got.Quantity)
+	}
+	flows, total, err := svc.ListFlows(ctx, model.FlowFilter{RefNo: task.TaskNo})
+	mustNoErr(t, "list count flows", err)
+	if total != 1 || flows[0].FlowType != model.FlowCountIn || flows[0].Quantity != 1 || flows[0].BalanceAfter != 8 {
+		t.Fatalf("count flow mismatch: %+v", flows)
+	}
+	_, err = svc.RecordInventoryCount(ctx, task.ID, task.Items[0].ID, model.RecordInventoryCountInput{ActualQuantity: 9, Operator: "counter"})
+	mustErrCode(t, "record submitted", err, model.CodeCountLocked)
+	summary, err := svc.InventoryCountDifferenceSummary(ctx, &locID, "2026-08-16", "2026-08-17")
+	mustNoErr(t, "count summary", err)
+	if len(summary) != 1 || summary[0].LossQuantity != 2 || summary[0].NetDifference != -2 {
+		t.Fatalf("summary mismatch: %+v", summary)
+	}
+}
+func TestInventoryCountValidationAndVoid(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	_, supID, locID, prodID := seed(t, svc)
+	inbound(t, svc, prodID, locID, supID, "COUNT-V", "2026-08-01", "2026-09-01", 2)
+	task, err := svc.CreateInventoryCount(ctx, model.CreateInventoryCountInput{LocationID: locID, Operator: "leader"})
+	mustNoErr(t, "create count", err)
+	_, err = svc.RecordInventoryCount(ctx, task.ID, task.Items[0].ID, model.RecordInventoryCountInput{ActualQuantity: -1, Operator: "counter"})
+	mustErrCode(t, "negative actual", err, model.CodeInvalid)
+	voided, err := svc.VoidInventoryCount(ctx, task.ID, "leader")
+	mustNoErr(t, "void count", err)
+	if voided.Status != model.CountVoided {
+		t.Fatalf("status=%s", voided.Status)
+	}
+	_, err = svc.SubmitInventoryCount(ctx, task.ID, "leader")
+	mustErrCode(t, "submit voided", err, model.CodeCountLocked)
+	audits, err := svc.ListAudit(ctx, "inventory_count", task.ID)
+	mustNoErr(t, "count audits", err)
+	if len(audits) != 2 || audits[1].Action != string(model.AuditVoid) {
+		t.Fatalf("audit mismatch: %+v", audits)
 	}
 }
 func TestAuditLogOnUpdate(t *testing.T) {

@@ -24,6 +24,32 @@ curl -X POST http://localhost:8118/api/v1/outbound -H 'Content-Type: application
 curl 'http://localhost:8118/api/v1/batches?page=1&page_size=20&sort=expiry_date&order=asc'
 ```
 
+## 库存盘点
+
+盘点任务创建时会固定保存指定仓位全部未归档批次的账面数量。创建任务后入库的新批次不会进入旧任务；所有明细录入实际数量后才能提交，提交后任务和调整流水不可修改。
+
+```bash
+# 创建任务并查看快照明细
+curl -X POST http://localhost:8118/api/inventory-counts -H 'Content-Type: application/json' \
+  -d '{"location_id":1,"operator":"leader01"}'
+curl http://localhost:8118/api/inventory-counts/1
+
+# 对每条明细录入实际数量，随后提交
+curl -X PUT http://localhost:8118/api/inventory-counts/1/items/1 -H 'Content-Type: application/json' \
+  -d '{"actual_quantity":18,"remark":"复点确认","operator":"counter01"}'
+curl -X POST http://localhost:8118/api/inventory-counts/1/submit -H 'X-Operator: leader01'
+
+# 待处理任务也可以作废
+curl -X POST http://localhost:8118/api/inventory-counts/2/void -H 'Content-Type: application/json' \
+  -d '{"operator":"leader01"}'
+
+# 分页筛选、差异汇总、审计和调整流水
+curl 'http://localhost:8118/api/inventory-counts?location_id=1&status=submitted&page=1&page_size=20'
+curl 'http://localhost:8118/api/reports/inventory-count-differences?location_id=1&date_from=2026-08-01&date_to=2026-08-31'
+curl 'http://localhost:8118/api/audit-logs?entity_type=inventory_count&entity_id=1'
+curl 'http://localhost:8118/api/inventory/flows?ref_no=COUNT-2026-08-16-1'
+```
+
 ## Docker
 
 ```bash

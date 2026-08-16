@@ -83,3 +83,33 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at  DATETIME     NOT NULL,
   INDEX idx_audit_entity (entity_type, entity_id)
 );
+CREATE TABLE IF NOT EXISTS inventory_count_tasks (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  task_no VARCHAR(50) NOT NULL UNIQUE,
+  location_id BIGINT NOT NULL,
+  snapshot_at DATETIME NOT NULL,
+  operator VARCHAR(100) NOT NULL,
+  status VARCHAR(20) NOT NULL,
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL,
+  submitted_at DATETIME NULL,
+  voided_at DATETIME NULL,
+  INDEX idx_count_tasks_location (location_id),
+  INDEX idx_count_tasks_status (status),
+  INDEX idx_count_tasks_snapshot (snapshot_at)
+);
+CREATE TABLE IF NOT EXISTS inventory_count_items (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  task_id BIGINT NOT NULL,
+  batch_id BIGINT NOT NULL,
+  product_id BIGINT NOT NULL,
+  batch_no VARCHAR(100) NOT NULL,
+  book_quantity INT NOT NULL,
+  actual_quantity INT NULL,
+  difference INT NULL,
+  remark VARCHAR(500) NOT NULL DEFAULT '',
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL,
+  UNIQUE KEY uk_count_item_task_batch (task_id, batch_id),
+  INDEX idx_count_items_task (task_id)
+);

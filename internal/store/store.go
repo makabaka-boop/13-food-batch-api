@@ -1,18 +1,22 @@
 package store
+
 import (
 	"context"
 	"database/sql"
 	_ "embed"
 	"fmt"
-	"strings"
 	"foodbatch/internal/model"
 	_ "github.com/go-sql-driver/mysql" // mysql driver (production)
 	_ "modernc.org/sqlite"
+	"strings"
 )
+
 //go:embed schema_mysql.sql
 var schemaMySQL string
+
 //go:embed schema_sqlite.sql
 var schemaSQLite string
+
 type DBTX interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
@@ -23,6 +27,7 @@ type Store struct {
 	q      DBTX
 	driver string
 }
+
 func New(ctx context.Context, driver, dsn string, maxOpen, maxIdle int) (*Store, error) {
 	st, err := Open(driver, dsn, maxOpen, maxIdle)
 	if err != nil {
@@ -190,9 +195,11 @@ func scanBatch(sc func(...any) error) (*model.Batch, error) {
 	}
 	return &b, nil
 }
+
 const batchDetailCols = "b.id, b.product_id, b.batch_no, b.location_id, b.supplier_id, b.quantity, " +
 	"b.production_date, b.expiry_date, b.created_at, b.updated_at, b.deleted_at, " +
 	"p.code, p.name, c.name, l.name, su.name"
+
 func scanBatchDetail(sc func(...any) error) (*model.BatchDetail, error) {
 	var d model.BatchDetail
 	var sid sql.NullInt64
@@ -222,11 +229,45 @@ func scanAudit(sc func(...any) error) (*model.AuditLog, error) {
 	var a model.AuditLog
 	return &a, sc(&a.ID, &a.EntityType, &a.EntityID, &a.Action, &a.Field, &a.OldValue, &a.NewValue, &a.Operator, &a.CreatedAt)
 }
+func scanCountTask(sc func(...any) error) (*model.InventoryCountTask, error) {
+	var t model.InventoryCountTask
+	var submitted, voided sql.NullString
+	if err := sc(&t.ID, &t.TaskNo, &t.LocationID, &t.SnapshotAt, &t.Operator, &t.Status,
+		&t.CreatedAt, &t.UpdatedAt, &submitted, &voided); err != nil {
+		return nil, err
+	}
+	if submitted.Valid {
+		t.SubmittedAt = &submitted.String
+	}
+	if voided.Valid {
+		t.VoidedAt = &voided.String
+	}
+	return &t, nil
+}
+func scanCountItem(sc func(...any) error) (*model.InventoryCountItem, error) {
+	var item model.InventoryCountItem
+	var actual, difference sql.NullInt64
+	if err := sc(&item.ID, &item.TaskID, &item.BatchID, &item.ProductID, &item.BatchNo,
+		&item.BookQuantity, &actual, &difference, &item.Remark, &item.CreatedAt, &item.UpdatedAt); err != nil {
+		return nil, err
+	}
+	if actual.Valid {
+		v := int(actual.Int64)
+		item.ActualQuantity = &v
+	}
+	if difference.Valid {
+		v := int(difference.Int64)
+		item.Difference = &v
+	}
+	return &item, nil
+}
+
 const batchFrom = "batches b " +
 	"LEFT JOIN products p ON p.id=b.product_id " +
 	"LEFT JOIN categories c ON c.id=p.category_id " +
 	"LEFT JOIN locations l ON l.id=b.location_id " +
 	"LEFT JOIN suppliers su ON su.id=b.supplier_id"
+
 func (s *Store) CreateCategory(ctx context.Context, c *model.Category) error {
 	res, err := s.q.ExecContext(ctx, "INSERT INTO categories (name, description, created_at, updated_at, deleted_at) VALUES (?,?,?,?,NULL)", c.Name, c.Description, c.CreatedAt, c.UpdatedAt)
 	return setID(res, err, &c.ID)
@@ -329,6 +370,9 @@ func (s *Store) CreateBatch(ctx context.Context, b *model.Batch) error {
 }
 func (s *Store) GetBatch(ctx context.Context, id int64) (*model.Batch, error) {
 	return scanBatch(s.q.QueryRowContext(ctx, "SELECT id, product_id, batch_no, location_id, supplier_id, quantity, production_date, expiry_date, created_at, updated_at, deleted_at FROM batches WHERE id=? AND deleted_at IS NULL", id).Scan)
+}
+func (s *Store) GetBatchForUpdate(ctx context.Context, id int64) (*model.Batch, error) {
+	return scanBatch(s.q.QueryRowContext(ctx, "SELECT id, product_id, batch_no, location_id, supplier_id, quantity, production_date, expiry_date, created_at, updated_at, deleted_at FROM batches WHERE id=? AND deleted_at IS NULL"+s.lockSuffix(), id).Scan)
 }
 func (s *Store) BatchNoExists(ctx context.Context, productID int64, batchNo string, excludeID int64) (bool, error) {
 	return existsCount(s.q.QueryRowContext(ctx, "SELECT COUNT(*) FROM batches WHERE product_id=? AND batch_no=? AND deleted_at IS NULL AND id<>?", productID, batchNo, excludeID).Scan)
@@ -521,6 +565,180 @@ func (s *Store) ListAudit(ctx context.Context, entityType string, entityID int64
 			return nil, err
 		}
 		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+const countTaskCols = "id, task_no, location_id, snapshot_at, operator, status, created_at, updated_at, submitted_at, voided_at"
+const countItemCols = "id, task_id, batch_id, product_id, batch_no, book_quantity, actual_quantity, difference, remark, created_at, updated_at"
+
+func (s *Store) ListLocationBatches(ctx context.Context, locationID int64) ([]*model.Batch, error) {
+	rows, err := s.q.QueryContext(ctx, "SELECT id, product_id, batch_no, location_id, supplier_id, quantity, production_date, expiry_date, created_at, updated_at, deleted_at FROM batches WHERE location_id=? AND deleted_at IS NULL ORDER BY id", locationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]*model.Batch, 0)
+	for rows.Next() {
+		b, err := scanBatch(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+func (s *Store) CreateCountTask(ctx context.Context, task *model.InventoryCountTask) error {
+	res, err := s.q.ExecContext(ctx, "INSERT INTO inventory_count_tasks (task_no, location_id, snapshot_at, operator, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+		task.TaskNo, task.LocationID, task.SnapshotAt, task.Operator, task.Status, task.CreatedAt, task.UpdatedAt)
+	return setID(res, err, &task.ID)
+}
+func (s *Store) CreateCountItem(ctx context.Context, item *model.InventoryCountItem) error {
+	res, err := s.q.ExecContext(ctx, "INSERT INTO inventory_count_items (task_id, batch_id, product_id, batch_no, book_quantity, actual_quantity, difference, remark, created_at, updated_at) VALUES (?,?,?,?,?,NULL,NULL,?,?,?)",
+		item.TaskID, item.BatchID, item.ProductID, item.BatchNo, item.BookQuantity, item.Remark, item.CreatedAt, item.UpdatedAt)
+	return setID(res, err, &item.ID)
+}
+func (s *Store) GetCountTask(ctx context.Context, id int64) (*model.InventoryCountTask, error) {
+	return scanCountTask(s.q.QueryRowContext(ctx, "SELECT "+countTaskCols+" FROM inventory_count_tasks WHERE id=?", id).Scan)
+}
+func (s *Store) GetCountTaskForUpdate(ctx context.Context, id int64) (*model.InventoryCountTask, error) {
+	return scanCountTask(s.q.QueryRowContext(ctx, "SELECT "+countTaskCols+" FROM inventory_count_tasks WHERE id=?"+s.lockSuffix(), id).Scan)
+}
+func (s *Store) ListCountItems(ctx context.Context, taskID int64) ([]*model.InventoryCountItem, error) {
+	rows, err := s.q.QueryContext(ctx, "SELECT "+countItemCols+" FROM inventory_count_items WHERE task_id=? ORDER BY id", taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]*model.InventoryCountItem, 0)
+	for rows.Next() {
+		item, err := scanCountItem(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+func (s *Store) GetCountItem(ctx context.Context, taskID, itemID int64) (*model.InventoryCountItem, error) {
+	return scanCountItem(s.q.QueryRowContext(ctx, "SELECT "+countItemCols+" FROM inventory_count_items WHERE id=? AND task_id=?", itemID, taskID).Scan)
+}
+func (s *Store) SetCountItemActual(ctx context.Context, taskID, itemID int64, actual int, remark, updated string) error {
+	res, err := s.q.ExecContext(ctx, "UPDATE inventory_count_items SET actual_quantity=?, remark=?, updated_at=? WHERE id=? AND task_id=?", actual, remark, updated, itemID, taskID)
+	return assertOne(res, err, "inventory_count_item")
+}
+func (s *Store) SetCountItemDifference(ctx context.Context, itemID int64, difference int, updated string) error {
+	res, err := s.q.ExecContext(ctx, "UPDATE inventory_count_items SET difference=?, updated_at=? WHERE id=?", difference, updated, itemID)
+	return assertOne(res, err, "inventory_count_item")
+}
+func (s *Store) UpdateCountTaskStatus(ctx context.Context, id int64, status model.CountStatus, ts string) error {
+	column := "submitted_at"
+	if status == model.CountVoided {
+		column = "voided_at"
+	} else if status != model.CountSubmitted {
+		return model.ErrConflict("invalid count task status")
+	}
+	res, err := s.q.ExecContext(ctx, "UPDATE inventory_count_tasks SET status=?, "+column+"=?, updated_at=? WHERE id=? AND status=?", status, ts, ts, id, model.CountPending)
+	return assertOne(res, err, "inventory_count_task")
+}
+func (s *Store) GetCountDetail(ctx context.Context, id int64) (*model.InventoryCountDetail, error) {
+	var d model.InventoryCountDetail
+	var submitted, voided sql.NullString
+	err := s.q.QueryRowContext(ctx, "SELECT t."+strings.ReplaceAll(countTaskCols, ", ", ", t.")+", l.code, l.name FROM inventory_count_tasks t LEFT JOIN locations l ON l.id=t.location_id WHERE t.id=?", id).Scan(
+		&d.ID, &d.TaskNo, &d.LocationID, &d.SnapshotAt, &d.Operator, &d.Status, &d.CreatedAt, &d.UpdatedAt, &submitted, &voided, &d.LocationCode, &d.LocationName)
+	if err != nil {
+		return nil, err
+	}
+	if submitted.Valid {
+		d.SubmittedAt = &submitted.String
+	}
+	if voided.Valid {
+		d.VoidedAt = &voided.String
+	}
+	d.Items, err = s.ListCountItems(ctx, id)
+	return &d, err
+}
+func (s *Store) ListCountTasks(ctx context.Context, f model.InventoryCountFilter) ([]*model.InventoryCountDetail, int64, error) {
+	f.PageQuery = normalizePage(f.PageQuery)
+	where, args := "1=1", []any{}
+	if f.LocationID != nil {
+		where += " AND t.location_id=?"
+		args = append(args, *f.LocationID)
+	}
+	if f.Status != "" {
+		where += " AND t.status=?"
+		args = append(args, f.Status)
+	}
+	if f.DateFrom != "" {
+		where += " AND t.snapshot_at>=?"
+		args = append(args, f.DateFrom)
+	}
+	if f.DateTo != "" {
+		where += " AND t.snapshot_at<=?"
+		args = append(args, f.DateTo)
+	}
+	var total int64
+	if err := s.q.QueryRowContext(ctx, "SELECT COUNT(*) FROM inventory_count_tasks t WHERE "+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	dataArgs := append(append([]any{}, args...), f.PageSize, f.Offset())
+	rows, err := s.q.QueryContext(ctx, "SELECT t."+strings.ReplaceAll(countTaskCols, ", ", ", t.")+", l.code, l.name FROM inventory_count_tasks t LEFT JOIN locations l ON l.id=t.location_id WHERE "+where+" ORDER BY t.id DESC LIMIT ? OFFSET ?", dataArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]*model.InventoryCountDetail, 0)
+	for rows.Next() {
+		var d model.InventoryCountDetail
+		var submitted, voided sql.NullString
+		if err := rows.Scan(&d.ID, &d.TaskNo, &d.LocationID, &d.SnapshotAt, &d.Operator, &d.Status, &d.CreatedAt, &d.UpdatedAt, &submitted, &voided, &d.LocationCode, &d.LocationName); err != nil {
+			return nil, 0, err
+		}
+		if submitted.Valid {
+			d.SubmittedAt = &submitted.String
+		}
+		if voided.Valid {
+			d.VoidedAt = &voided.String
+		}
+		out = append(out, &d)
+	}
+	return out, total, rows.Err()
+}
+func (s *Store) CountDifferenceSummary(ctx context.Context, locationID *int64, from, to string) ([]*model.InventoryCountDifferenceSummary, error) {
+	dateExpr := "date(t.snapshot_at)"
+	if s.driver == "mysql" {
+		dateExpr = "DATE(t.snapshot_at)"
+	}
+	where, args := "t.status=?", []any{model.CountSubmitted}
+	if locationID != nil {
+		where += " AND t.location_id=?"
+		args = append(args, *locationID)
+	}
+	if from != "" {
+		where += " AND t.snapshot_at>=?"
+		args = append(args, from)
+	}
+	if to != "" {
+		where += " AND t.snapshot_at<=?"
+		args = append(args, to)
+	}
+	q := "SELECT t.location_id,l.code,l.name," + dateExpr + ",COUNT(DISTINCT t.id)," +
+		"COALESCE(SUM(CASE WHEN i.difference>0 THEN i.difference ELSE 0 END),0)," +
+		"COALESCE(SUM(CASE WHEN i.difference<0 THEN -i.difference ELSE 0 END),0),COALESCE(SUM(i.difference),0) " +
+		"FROM inventory_count_tasks t JOIN inventory_count_items i ON i.task_id=t.id LEFT JOIN locations l ON l.id=t.location_id WHERE " + where +
+		" GROUP BY t.location_id,l.code,l.name," + dateExpr + " ORDER BY " + dateExpr + " DESC,t.location_id"
+	rows, err := s.q.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]*model.InventoryCountDifferenceSummary, 0)
+	for rows.Next() {
+		var v model.InventoryCountDifferenceSummary
+		if err := rows.Scan(&v.LocationID, &v.LocationCode, &v.LocationName, &v.CountDate, &v.TaskCount, &v.GainQuantity, &v.LossQuantity, &v.NetDifference); err != nil {
+			return nil, err
+		}
+		out = append(out, &v)
 	}
 	return out, rows.Err()
 }

@@ -78,3 +78,33 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   operator    TEXT NOT NULL DEFAULT '',
   created_at  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS inventory_count_tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_no TEXT NOT NULL UNIQUE,
+  location_id INTEGER NOT NULL,
+  snapshot_at TEXT NOT NULL,
+  operator TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  submitted_at TEXT,
+  voided_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_count_tasks_location ON inventory_count_tasks(location_id);
+CREATE INDEX IF NOT EXISTS idx_count_tasks_status ON inventory_count_tasks(status);
+CREATE INDEX IF NOT EXISTS idx_count_tasks_snapshot ON inventory_count_tasks(snapshot_at);
+CREATE TABLE IF NOT EXISTS inventory_count_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL,
+  batch_id INTEGER NOT NULL,
+  product_id INTEGER NOT NULL,
+  batch_no TEXT NOT NULL,
+  book_quantity INTEGER NOT NULL,
+  actual_quantity INTEGER,
+  difference INTEGER,
+  remark TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(task_id, batch_id)
+);
+CREATE INDEX IF NOT EXISTS idx_count_items_task ON inventory_count_items(task_id);
