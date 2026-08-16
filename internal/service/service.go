@@ -1,17 +1,21 @@
 package service
+
 import (
 	"context"
+	"database/sql"
 	"fmt"
-	"sync/atomic"
-	"time"
 	"foodbatch/internal/model"
 	"foodbatch/internal/store"
+	"sync/atomic"
+	"time"
 )
+
 type Service struct {
 	store  *store.Store
 	now    func() time.Time
 	refSeq atomic.Int64
 }
+
 func New(s *store.Store) *Service { return &Service{store: s, now: time.Now} }
 func (s *Service) WithClock(now func() time.Time) *Service {
 	return &Service{store: s.store, now: now}
@@ -133,7 +137,15 @@ func (s *Service) CreateLocation(ctx context.Context, in model.CreateLocationInp
 	if in.Name == "" {
 		return nil, model.ErrInvalid("仓位名称不能为空", nil)
 	}
-	l := &model.Location{Code: in.Code, Name: in.Name, Description: model.Normalize(in.Description), CreatedAt: s.nowDT(), UpdatedAt: s.nowDT()}
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	quarantine := false
+	if in.Quarantine != nil {
+		quarantine = *in.Quarantine
+	}
+	l := &model.Location{Code: in.Code, Name: in.Name, Description: model.Normalize(in.Description), Enabled: enabled, Quarantine: quarantine, CreatedAt: s.nowDT(), UpdatedAt: s.nowDT()}
 	err := s.store.InTx(ctx, func(tx *store.Store) error {
 		exists, err := tx.LocationCodeExists(ctx, in.Code, 0)
 		if err != nil {
@@ -178,6 +190,12 @@ func (s *Service) UpdateLocation(ctx context.Context, id int64, in model.UpdateL
 		if in.Description != nil {
 			nc.Description = model.Normalize(*in.Description)
 		}
+		if in.Enabled != nil {
+			nc.Enabled = *in.Enabled
+		}
+		if in.Quarantine != nil {
+			nc.Quarantine = *in.Quarantine
+		}
 		if nc.Code != old.Code {
 			exists, err := tx.LocationCodeExists(ctx, nc.Code, id)
 			if err != nil {
@@ -192,7 +210,7 @@ func (s *Service) UpdateLocation(ctx context.Context, id int64, in model.UpdateL
 			return err
 		}
 		updated = &nc
-		return s.auditOn(tx, ctx, "location", id, operator, []fieldDiff{{"code", old.Code, nc.Code}, {"name", old.Name, nc.Name}, {"description", old.Description, nc.Description}})
+		return s.auditOn(tx, ctx, "location", id, operator, []fieldDiff{{"code", old.Code, nc.Code}, {"name", old.Name, nc.Name}, {"description", old.Description, nc.Description}, {"enabled", fmt.Sprint(old.Enabled), fmt.Sprint(nc.Enabled)}, {"quarantine", fmt.Sprint(old.Quarantine), fmt.Sprint(nc.Quarantine)}})
 	})
 	return updated, err
 }
@@ -591,6 +609,166 @@ func (s *Service) Spoilage(ctx context.Context, in model.SpoilageInput) (*model.
 	})
 	return flow, err
 }
+
+func (s *Service) CreateTransfer(ctx context.Context, in model.CreateTransferInput) (*model.Transfer, error) {
+	in.Reason = model.Normalize(in.Reason)
+	in.Operator = model.Normalize(in.Operator)
+	if in.Quantity <= 0 {
+		return nil, model.ErrInvalid("调拨数量必须为正", nil)
+	}
+	if in.Reason == "" || in.Operator == "" {
+		return nil, model.ErrInvalid("调拨原因和操作人不能为空", nil)
+	}
+	b, err := s.store.GetBatch(ctx, in.BatchID)
+	if err != nil {
+		return nil, translateNotFound(err, "batch", in.BatchID)
+	}
+	to, err := s.store.GetLocation(ctx, in.ToLocationID)
+	if err != nil {
+		return nil, translateNotFound(err, "location", in.ToLocationID)
+	}
+	if err := validateTransfer(b, to, in.Quantity, s.todayStr()); err != nil {
+		return nil, err
+	}
+	now := s.nowDT()
+	t := &model.Transfer{TransferNo: s.newRefNo("TR"), BatchID: b.ID, ProductID: b.ProductID,
+		FromLocationID: b.LocationID, ToLocationID: to.ID, Quantity: in.Quantity, Reason: in.Reason,
+		Operator: in.Operator, Status: model.TransferPending, CreatedAt: now, UpdatedAt: now}
+	err = s.store.InTx(ctx, func(tx *store.Store) error {
+		if err := tx.CreateTransfer(ctx, t); err != nil {
+			return err
+		}
+		return s.createAudit(tx, ctx, "transfer", t.ID, string(model.AuditCreate), "status", "", string(t.Status), in.Operator)
+	})
+	return t, err
+}
+
+func (s *Service) GetTransfer(ctx context.Context, id int64) (*model.TransferDetail, error) {
+	t, err := s.store.GetTransfer(ctx, id)
+	return t, translateNotFound(err, "transfer", id)
+}
+
+func (s *Service) ListTransfers(ctx context.Context, f model.TransferFilter) ([]*model.TransferDetail, int64, error) {
+	return s.store.ListTransfers(ctx, f)
+}
+
+func (s *Service) CancelTransfer(ctx context.Context, id int64, operator string) (*model.TransferDetail, error) {
+	operator = model.Normalize(operator)
+	if operator == "" {
+		return nil, model.ErrInvalid("操作人不能为空", nil)
+	}
+	err := s.store.InTx(ctx, func(tx *store.Store) error {
+		t, err := tx.GetTransferForUpdate(ctx, id)
+		if err != nil {
+			return translateNotFound(err, "transfer", id)
+		}
+		if t.Status == model.TransferConfirmed {
+			return model.NewBizError(model.CodeTransferConfirmed, "已确认调拨不可取消", nil)
+		}
+		if t.Status != model.TransferPending {
+			return model.ErrConflict("调拨单已取消")
+		}
+		if err := tx.UpdateTransferStatus(ctx, id, model.TransferCancelled, s.nowDT()); err != nil {
+			return err
+		}
+		return s.createAudit(tx, ctx, "transfer", id, string(model.AuditCancel), "status", string(t.Status), string(model.TransferCancelled), operator)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.GetTransfer(ctx, id)
+}
+
+func (s *Service) ConfirmTransfer(ctx context.Context, id int64, operator string) (*model.TransferDetail, error) {
+	operator = model.Normalize(operator)
+	if operator == "" {
+		return nil, model.ErrInvalid("操作人不能为空", nil)
+	}
+	err := s.store.InTx(ctx, func(tx *store.Store) error {
+		t, err := tx.GetTransferForUpdate(ctx, id)
+		if err != nil {
+			return translateNotFound(err, "transfer", id)
+		}
+		if t.Status == model.TransferConfirmed {
+			return model.NewBizError(model.CodeTransferConfirmed, "调拨单已确认", nil)
+		}
+		if t.Status != model.TransferPending {
+			return model.ErrConflict("已取消调拨不可确认")
+		}
+		source, err := tx.GetBatchForUpdate(ctx, t.BatchID)
+		if err != nil {
+			return translateNotFound(err, "batch", t.BatchID)
+		}
+		to, err := tx.GetLocation(ctx, t.ToLocationID)
+		if err != nil {
+			return translateNotFound(err, "location", t.ToLocationID)
+		}
+		if err := validateTransfer(source, to, t.Quantity, s.todayStr()); err != nil {
+			return err
+		}
+		now := s.nowDT()
+		sourceQty := source.Quantity - t.Quantity
+		if err := tx.SetBatchQuantity(ctx, source.ID, sourceQty, now); err != nil {
+			return err
+		}
+		target, err := tx.FindActiveBatchForUpdate(ctx, source.ProductID, source.BatchNo, to.ID)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if err == sql.ErrNoRows {
+			target = &model.Batch{ProductID: source.ProductID, BatchNo: source.BatchNo, LocationID: to.ID,
+				SupplierID: source.SupplierID, Quantity: t.Quantity, ProductionDate: source.ProductionDate,
+				ExpiryDate: source.ExpiryDate, CreatedAt: now, UpdatedAt: now}
+			if err := tx.CreateBatch(ctx, target); err != nil {
+				return err
+			}
+		} else {
+			target.Quantity += t.Quantity
+			if err := tx.SetBatchQuantity(ctx, target.ID, target.Quantity, now); err != nil {
+				return err
+			}
+		}
+		for _, flow := range []*model.Flow{
+			{BatchID: source.ID, ProductID: source.ProductID, FlowType: model.FlowTransferOut, Quantity: t.Quantity, BalanceAfter: sourceQty, Reason: t.Reason, Operator: operator, RefNo: t.TransferNo, CreatedAt: now},
+			{BatchID: target.ID, ProductID: target.ProductID, FlowType: model.FlowTransferIn, Quantity: t.Quantity, BalanceAfter: target.Quantity, Reason: t.Reason, Operator: operator, RefNo: t.TransferNo, CreatedAt: now},
+		} {
+			if err := tx.CreateFlow(ctx, flow); err != nil {
+				return err
+			}
+		}
+		if err := tx.UpdateTransferStatus(ctx, id, model.TransferConfirmed, now); err != nil {
+			return err
+		}
+		return s.createAudit(tx, ctx, "transfer", id, string(model.AuditConfirm), "status", string(t.Status), string(model.TransferConfirmed), operator)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.GetTransfer(ctx, id)
+}
+
+func (s *Service) TransferStats(ctx context.Context) (*model.TransferStats, error) {
+	return s.store.TransferStats(ctx)
+}
+
+func validateTransfer(source *model.Batch, target *model.Location, quantity int, today string) error {
+	if quantity <= 0 {
+		return model.ErrInvalid("调拨数量必须为正", nil)
+	}
+	if source.LocationID == target.ID {
+		return model.ErrInvalid("源仓位与目标仓位不能相同", nil)
+	}
+	if !target.Enabled {
+		return model.NewBizError(model.CodeDisabledLocation, "目标仓位未启用", map[string]any{"location_id": target.ID})
+	}
+	if quantity > source.Quantity {
+		return model.NewBizError(model.CodeInsufficientStock, "调拨数量超过源批次可用库存", map[string]any{"requested": quantity, "available": source.Quantity})
+	}
+	if source.ExpiryDate < today && !target.Quarantine {
+		return model.NewBizError(model.CodeExpiredBatch, "过期批次只能调入隔离仓位", map[string]any{"location_id": target.ID})
+	}
+	return nil
+}
 func (s *Service) ExpiringSoon(ctx context.Context, days int) ([]*model.BatchDetail, error) {
 	if days <= 0 {
 		days = 7
@@ -616,7 +794,9 @@ func (s *Service) ListAudit(ctx context.Context, entityType string, entityID int
 	return s.store.ListAudit(ctx, entityType, entityID)
 }
 func (s *Service) PingDB(ctx context.Context) error { return s.store.Ping(ctx) }
+
 type fieldDiff struct{ Field, Old, New string }
+
 func (s *Service) auditOn(st *store.Store, ctx context.Context, entityType string, entityID int64, operator string, diffs []fieldDiff) error {
 	for _, d := range diffs {
 		if d.Old == d.New {
@@ -629,6 +809,10 @@ func (s *Service) auditOn(st *store.Store, ctx context.Context, entityType strin
 		}
 	}
 	return nil
+}
+func (s *Service) createAudit(st *store.Store, ctx context.Context, entityType string, entityID int64, action, field, oldValue, newValue, operator string) error {
+	return st.CreateAudit(ctx, &model.AuditLog{EntityType: entityType, EntityID: entityID, Action: action,
+		Field: field, OldValue: oldValue, NewValue: newValue, Operator: operator, CreatedAt: s.nowDT()})
 }
 func (s *Service) requireProduct(ctx context.Context, id int64) error {
 	if _, err := s.store.GetProduct(ctx, id); err != nil {
@@ -673,6 +857,12 @@ func isNotFound(err error) bool {
 		be = b
 	}
 	return be != nil && be.Code == model.CodeNotFound
+}
+func translateNotFound(err error, entity string, id int64) error {
+	if err == sql.ErrNoRows {
+		return model.ErrNotFound(entity, id)
+	}
+	return err
 }
 func itoa(v int64) string { return fmt.Sprintf("%d", v) }
 func ptrStr(p *int64) string {

@@ -1,18 +1,21 @@
 package service
+
 import (
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
-	"sync/atomic"
-	"testing"
-	"time"
 	"foodbatch/internal/model"
 	"foodbatch/internal/store"
 	_ "modernc.org/sqlite" // pure-Go sqlite driver for in-memory tests
+	"sync/atomic"
+	"testing"
+	"time"
 )
+
 var fixedNow = func() time.Time { return time.Date(2026, 8, 16, 12, 0, 0, 0, time.UTC) }
 var testDBSeq atomic.Int64
+
 func newTestService(t *testing.T) (*Service, *store.Store) {
 	t.Helper()
 	n := testDBSeq.Add(1)
@@ -248,7 +251,7 @@ func TestBatchListFilterAndStatus(t *testing.T) {
 	svc, _ := newTestService(t)
 	ctx := context.Background()
 	_, supID, locID, prodID := seed(t, svc)
-	inbound(t, svc, prodID, locID, supID, "EXP", "2026-07-01", "2026-08-10", 5) // expired
+	inbound(t, svc, prodID, locID, supID, "EXP", "2026-07-01", "2026-08-10", 5)  // expired
 	inbound(t, svc, prodID, locID, supID, "SOON", "2026-08-01", "2026-08-20", 5) // expiring
 	bSoon := inbound(t, svc, prodID, locID, supID, "ZERO", "2026-08-01", "2026-08-20", 3)
 	_, _ = svc.Spoilage(ctx, model.SpoilageInput{BatchID: bSoon.ID, Quantity: 3, Reason: "x", Operator: "o"})
@@ -266,6 +269,116 @@ func TestBatchListFilterAndStatus(t *testing.T) {
 	mustNoErr(t, "list sorted", err)
 	if len(items) < 2 || items[0].ExpiryDate > items[1].ExpiryDate {
 		t.Fatalf("expiry asc sort wrong: %+v", items)
+	}
+}
+
+func TestTransferConfirmCreatesTargetAndPairedFlows(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	_, supID, fromID, prodID := seed(t, svc)
+	to, err := svc.CreateLocation(ctx, model.CreateLocationInput{Code: "B-01", Name: "B区1架"}, "tester")
+	mustNoErr(t, "create target", err)
+	source := inbound(t, svc, prodID, fromID, supID, "MOVE", "2026-08-01", "2026-09-01", 10)
+	tr, err := svc.CreateTransfer(ctx, model.CreateTransferInput{BatchID: source.ID, ToLocationID: to.ID, Quantity: 4, Reason: "库位整理", Operator: "alice"})
+	mustNoErr(t, "create transfer", err)
+	confirmed, err := svc.ConfirmTransfer(ctx, tr.ID, "manager")
+	mustNoErr(t, "confirm transfer", err)
+	if confirmed.Status != model.TransferConfirmed {
+		t.Fatalf("status=%s", confirmed.Status)
+	}
+	if got, _ := svc.GetBatch(ctx, source.ID); got.Quantity != 6 {
+		t.Fatalf("source quantity=%d", got.Quantity)
+	}
+	target, err := svc.store.FindActiveBatch(ctx, prodID, "MOVE", to.ID)
+	mustNoErr(t, "find target", err)
+	if target.Quantity != 4 || target.SupplierID == nil || *target.SupplierID != supID {
+		t.Fatalf("target mismatch: %+v", target)
+	}
+	flows, total, err := svc.ListFlows(ctx, model.FlowFilter{RefNo: tr.TransferNo})
+	mustNoErr(t, "list transfer flows", err)
+	if total != 2 || len(flows) != 2 || flows[0].FlowType != model.FlowTransferIn || flows[1].FlowType != model.FlowTransferOut {
+		t.Fatalf("paired flows mismatch: %+v", flows)
+	}
+	audits, err := svc.ListAudit(ctx, "transfer", tr.ID)
+	mustNoErr(t, "list transfer audits", err)
+	if len(audits) != 2 || audits[0].Action != string(model.AuditCreate) || audits[1].Action != string(model.AuditConfirm) {
+		t.Fatalf("audit mismatch: %+v", audits)
+	}
+}
+
+func TestTransferConfirmMergesTargetBatch(t *testing.T) {
+	svc, st := newTestService(t)
+	ctx := context.Background()
+	_, supID, fromID, prodID := seed(t, svc)
+	to, err := svc.CreateLocation(ctx, model.CreateLocationInput{Code: "B-02", Name: "B区2架"}, "tester")
+	mustNoErr(t, "create target", err)
+	source := inbound(t, svc, prodID, fromID, supID, "MERGE", "2026-08-01", "2026-09-01", 8)
+	now := svc.nowDT()
+	target := &model.Batch{ProductID: prodID, BatchNo: "MERGE", LocationID: to.ID, SupplierID: &supID, Quantity: 3, ProductionDate: "2026-08-01", ExpiryDate: "2026-09-01", CreatedAt: now, UpdatedAt: now}
+	mustNoErr(t, "seed target batch", st.CreateBatch(ctx, target))
+	tr, err := svc.CreateTransfer(ctx, model.CreateTransferInput{BatchID: source.ID, ToLocationID: to.ID, Quantity: 5, Reason: "合并", Operator: "alice"})
+	mustNoErr(t, "create transfer", err)
+	_, err = svc.ConfirmTransfer(ctx, tr.ID, "manager")
+	mustNoErr(t, "confirm transfer", err)
+	merged, err := st.FindActiveBatch(ctx, prodID, "MERGE", to.ID)
+	mustNoErr(t, "find merged", err)
+	if merged.ID != target.ID || merged.Quantity != 8 {
+		t.Fatalf("target not merged: %+v", merged)
+	}
+}
+
+func TestTransferValidationAndRollback(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	_, supID, fromID, prodID := seed(t, svc)
+	disabled := false
+	toDisabled, err := svc.CreateLocation(ctx, model.CreateLocationInput{Code: "OFF", Name: "停用位", Enabled: &disabled}, "tester")
+	mustNoErr(t, "create disabled", err)
+	quarantine := true
+	toQuarantine, err := svc.CreateLocation(ctx, model.CreateLocationInput{Code: "ISO", Name: "隔离位", Quarantine: &quarantine}, "tester")
+	mustNoErr(t, "create quarantine", err)
+	normal, err := svc.CreateLocation(ctx, model.CreateLocationInput{Code: "NORM", Name: "普通位"}, "tester")
+	mustNoErr(t, "create normal", err)
+	fresh := inbound(t, svc, prodID, fromID, supID, "FRESH-T", "2026-08-01", "2026-09-01", 5)
+	_, err = svc.CreateTransfer(ctx, model.CreateTransferInput{BatchID: fresh.ID, ToLocationID: fromID, Quantity: 1, Reason: "x", Operator: "a"})
+	mustErrCode(t, "same location", err, model.CodeInvalid)
+	_, err = svc.CreateTransfer(ctx, model.CreateTransferInput{BatchID: fresh.ID, ToLocationID: toDisabled.ID, Quantity: 1, Reason: "x", Operator: "a"})
+	mustErrCode(t, "disabled location", err, model.CodeDisabledLocation)
+	expired := inbound(t, svc, prodID, fromID, supID, "EXP-T", "2026-07-01", "2026-08-10", 5)
+	_, err = svc.CreateTransfer(ctx, model.CreateTransferInput{BatchID: expired.ID, ToLocationID: normal.ID, Quantity: 1, Reason: "x", Operator: "a"})
+	mustErrCode(t, "expired to normal", err, model.CodeExpiredBatch)
+	tr, err := svc.CreateTransfer(ctx, model.CreateTransferInput{BatchID: expired.ID, ToLocationID: toQuarantine.ID, Quantity: 4, Reason: "隔离", Operator: "a"})
+	mustNoErr(t, "expired to quarantine", err)
+	_, err = svc.Spoilage(ctx, model.SpoilageInput{BatchID: expired.ID, Quantity: 3, Reason: "复检报损", Operator: "a"})
+	mustNoErr(t, "reduce source before confirm", err)
+	_, err = svc.ConfirmTransfer(ctx, tr.ID, "manager")
+	mustErrCode(t, "confirm insufficient", err, model.CodeInsufficientStock)
+	got, _ := svc.GetTransfer(ctx, tr.ID)
+	if got.Status != model.TransferPending {
+		t.Fatalf("failed confirmation changed status: %s", got.Status)
+	}
+	flows, total, err := svc.ListFlows(ctx, model.FlowFilter{RefNo: tr.TransferNo})
+	mustNoErr(t, "list rolled back flows", err)
+	if total != 0 || len(flows) != 0 {
+		t.Fatalf("failed confirmation left flows: %+v", flows)
+	}
+}
+
+func TestConfirmedTransferCannotCancel(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	_, supID, fromID, prodID := seed(t, svc)
+	to, _ := svc.CreateLocation(ctx, model.CreateLocationInput{Code: "C-01", Name: "C区"}, "tester")
+	b := inbound(t, svc, prodID, fromID, supID, "LOCKED", "2026-08-01", "2026-09-01", 3)
+	tr, _ := svc.CreateTransfer(ctx, model.CreateTransferInput{BatchID: b.ID, ToLocationID: to.ID, Quantity: 1, Reason: "x", Operator: "a"})
+	_, err := svc.ConfirmTransfer(ctx, tr.ID, "manager")
+	mustNoErr(t, "confirm", err)
+	_, err = svc.CancelTransfer(ctx, tr.ID, "manager")
+	mustErrCode(t, "cancel confirmed", err, model.CodeTransferConfirmed)
+	stats, err := svc.TransferStats(ctx)
+	mustNoErr(t, "stats", err)
+	if stats.Total != 1 || stats.Confirmed != 1 || stats.TotalQuantity != 1 {
+		t.Fatalf("stats mismatch: %+v", stats)
 	}
 }
 func TestAuditLogOnUpdate(t *testing.T) {

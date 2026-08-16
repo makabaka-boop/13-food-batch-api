@@ -24,6 +24,30 @@ curl -X POST http://localhost:8118/api/v1/outbound -H 'Content-Type: application
 curl 'http://localhost:8118/api/v1/batches?page=1&page_size=20&sort=expiry_date&order=asc'
 ```
 
+## 仓位调拨
+
+调拨接口位于 `/api/transfers`。创建后调拨单处于 `pending` 状态，确认时才会在事务内移动库存并生成 `transfer_out`、`transfer_in` 成对流水。目标仓位需启用；过期批次只能调入 `quarantine=true` 的隔离仓位。
+
+```bash
+# 创建目标仓位（enabled 默认 true，隔离仓位可设置 quarantine=true）
+curl -X POST http://localhost:8118/api/locations -H 'Content-Type: application/json' \
+  -d '{"code":"B-02","name":"B区2架","enabled":true,"quarantine":false}'
+
+# 创建、查询、确认调拨
+curl -X POST http://localhost:8118/api/transfers -H 'Content-Type: application/json' \
+  -d '{"batch_id":1,"to_location_id":2,"quantity":5,"reason":"库位整理","operator":"warehouse01"}'
+curl 'http://localhost:8118/api/transfers?status=pending&page=1&page_size=20'
+curl http://localhost:8118/api/transfers/1
+curl -X POST http://localhost:8118/api/transfers/1/confirm -H 'X-Operator: manager01'
+
+# 待确认调拨可取消；已确认调拨不可取消
+curl -X POST http://localhost:8118/api/transfers/2/cancel -H 'Content-Type: application/json' \
+  -d '{"operator":"manager01"}'
+curl http://localhost:8118/api/reports/transfer-stats
+curl 'http://localhost:8118/api/inventory/flows?ref_no=TR-2026-08-16-1'
+curl 'http://localhost:8118/api/audit-logs?entity_type=transfer&entity_id=1'
+```
+
 ## Docker
 
 ```bash

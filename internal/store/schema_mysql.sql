@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS locations (
   code        VARCHAR(50)  NOT NULL,
   name        VARCHAR(100) NOT NULL,
   description VARCHAR(500) NOT NULL DEFAULT '',
+  enabled     TINYINT(1) NOT NULL DEFAULT 1,
+  quarantine  TINYINT(1) NOT NULL DEFAULT 0,
   created_at  DATETIME     NOT NULL,
   updated_at  DATETIME     NOT NULL,
   deleted_at  DATETIME     NULL,
@@ -82,4 +84,25 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   operator    VARCHAR(100) NOT NULL DEFAULT '',
   created_at  DATETIME     NOT NULL,
   INDEX idx_audit_entity (entity_type, entity_id)
+);
+CREATE TABLE IF NOT EXISTS transfers (
+  id               BIGINT AUTO_INCREMENT PRIMARY KEY,
+  transfer_no      VARCHAR(50)  NOT NULL UNIQUE,
+  batch_id         BIGINT       NOT NULL,
+  product_id       BIGINT       NOT NULL,
+  from_location_id BIGINT       NOT NULL,
+  to_location_id   BIGINT       NOT NULL,
+  quantity         INT          NOT NULL,
+  reason           VARCHAR(500) NOT NULL DEFAULT '',
+  operator         VARCHAR(100) NOT NULL DEFAULT '',
+  status           VARCHAR(20)  NOT NULL,
+  created_at       DATETIME     NOT NULL,
+  updated_at       DATETIME     NOT NULL,
+  confirmed_at     DATETIME     NULL,
+  cancelled_at     DATETIME     NULL,
+  INDEX idx_transfers_status (status),
+  INDEX idx_transfers_batch (batch_id),
+  INDEX idx_transfers_from_location (from_location_id),
+  INDEX idx_transfers_to_location (to_location_id),
+  INDEX idx_transfers_created (created_at)
 );

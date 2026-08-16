@@ -1,13 +1,16 @@
 package server
+
 import (
 	"context"
-	"net/http"
 	"foodbatch/internal/model"
 	"foodbatch/internal/service"
+	"net/http"
 )
+
 type Handler struct {
 	svc *service.Service
 }
+
 func NewHandler(svc *service.Service) *Handler { return &Handler{svc: svc} }
 func createHandler[In any, Out any](fn func(context.Context, In, string) (Out, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -183,6 +186,75 @@ func (h *Handler) ListFlows(w http.ResponseWriter, r *http.Request) {
 	}
 	writePaged(w, items, total, page, size)
 }
+func (h *Handler) CreateTransfer(w http.ResponseWriter, r *http.Request) {
+	var in model.CreateTransferInput
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if in.Operator == "" {
+		in.Operator = operator(r)
+	}
+	t, err := h.svc.CreateTransfer(r.Context(), in)
+	if err != nil {
+		writeError(w, logger, err)
+		return
+	}
+	writeOKCreated(w, t)
+}
+func (h *Handler) GetTransfer(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	t, err := h.svc.GetTransfer(r.Context(), id)
+	if err != nil {
+		writeError(w, logger, err)
+		return
+	}
+	writeOK(w, t)
+}
+func (h *Handler) ListTransfers(w http.ResponseWriter, r *http.Request) {
+	page, size := parsePage(r)
+	q := r.URL.Query()
+	items, total, err := h.svc.ListTransfers(r.Context(), model.TransferFilter{
+		PageQuery: model.PageQuery{Page: page, PageSize: size}, Status: model.TransferStatus(q.Get("status")),
+		BatchID: queryInt64Ptr(r, "batch_id"), ProductID: queryInt64Ptr(r, "product_id"),
+		FromLocationID: queryInt64Ptr(r, "from_location_id"), ToLocationID: queryInt64Ptr(r, "to_location_id"),
+		TransferNo: q.Get("transfer_no"), DateFrom: q.Get("date_from"), DateTo: q.Get("date_to"),
+	})
+	if err != nil {
+		writeError(w, logger, err)
+		return
+	}
+	writePaged(w, items, total, page, size)
+}
+func (h *Handler) CancelTransfer(w http.ResponseWriter, r *http.Request) {
+	h.transferAction(w, r, h.svc.CancelTransfer)
+}
+func (h *Handler) ConfirmTransfer(w http.ResponseWriter, r *http.Request) {
+	h.transferAction(w, r, h.svc.ConfirmTransfer)
+}
+func (h *Handler) transferAction(w http.ResponseWriter, r *http.Request, fn func(context.Context, int64, string) (*model.TransferDetail, error)) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	var body struct {
+		Operator string `json:"operator"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if body.Operator == "" {
+		body.Operator = operator(r)
+	}
+	t, err := fn(r.Context(), id, body.Operator)
+	if err != nil {
+		writeError(w, logger, err)
+		return
+	}
+	writeOK(w, t)
+}
 func (h *Handler) ListAudit(w http.ResponseWriter, r *http.Request) {
 	entityType := r.URL.Query().Get("entity_type")
 	entityID := queryInt64Ptr(r, "entity_id")
@@ -235,4 +307,12 @@ func (h *Handler) ReportSupplierRanking(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeOK(w, items)
+}
+func (h *Handler) ReportTransferStats(w http.ResponseWriter, r *http.Request) {
+	stats, err := h.svc.TransferStats(r.Context())
+	if err != nil {
+		writeError(w, logger, err)
+		return
+	}
+	writeOK(w, stats)
 }

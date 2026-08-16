@@ -1,12 +1,15 @@
 package server
+
 import (
+	"foodbatch/internal/model"
+	"foodbatch/internal/service"
 	"log/slog"
 	"net/http"
 	"time"
-	"foodbatch/internal/model"
-	"foodbatch/internal/service"
 )
+
 var logger *slog.Logger
+
 func NewRouter(svc *service.Service, log *slog.Logger) http.Handler {
 	logger = log
 	h := NewHandler(svc)
@@ -42,11 +45,17 @@ func NewRouter(svc *service.Service, log *slog.Logger) http.Handler {
 	mux.HandleFunc("POST /api/inventory/adjust", h.Adjust)
 	mux.HandleFunc("POST /api/inventory/spoilage", h.Spoilage)
 	mux.HandleFunc("GET /api/inventory/flows", h.ListFlows)
+	mux.HandleFunc("POST /api/transfers", h.CreateTransfer)
+	mux.HandleFunc("GET /api/transfers", h.ListTransfers)
+	mux.HandleFunc("GET /api/transfers/{id}", h.GetTransfer)
+	mux.HandleFunc("POST /api/transfers/{id}/cancel", h.CancelTransfer)
+	mux.HandleFunc("POST /api/transfers/{id}/confirm", h.ConfirmTransfer)
 	mux.HandleFunc("GET /api/audit-logs", h.ListAudit)
 	mux.HandleFunc("GET /api/reports/expiring", h.ReportExpiring)
 	mux.HandleFunc("GET /api/reports/expired", h.ReportExpired)
 	mux.HandleFunc("GET /api/reports/category-summary", h.ReportCategorySummary)
 	mux.HandleFunc("GET /api/reports/supplier-ranking", h.ReportSupplierRanking)
+	mux.HandleFunc("GET /api/reports/transfer-stats", h.ReportTransferStats)
 	return loggingMiddleware(mux, log)
 }
 func loggingMiddleware(next http.Handler, log *slog.Logger) http.Handler {
@@ -57,10 +66,12 @@ func loggingMiddleware(next http.Handler, log *slog.Logger) http.Handler {
 		log.Info("http", "method", r.Method, "path", r.URL.Path, "status", rw.status, "duration_ms", time.Since(start).Milliseconds(), "remote", r.RemoteAddr)
 	})
 }
+
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
 }
+
 func (s *statusRecorder) WriteHeader(code int) {
 	s.status = code
 	s.ResponseWriter.WriteHeader(code)

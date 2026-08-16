@@ -1,18 +1,22 @@
 package store
+
 import (
 	"context"
 	"database/sql"
 	_ "embed"
 	"fmt"
-	"strings"
 	"foodbatch/internal/model"
 	_ "github.com/go-sql-driver/mysql" // mysql driver (production)
 	_ "modernc.org/sqlite"
+	"strings"
 )
+
 //go:embed schema_mysql.sql
 var schemaMySQL string
+
 //go:embed schema_sqlite.sql
 var schemaSQLite string
+
 type DBTX interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
@@ -23,6 +27,7 @@ type Store struct {
 	q      DBTX
 	driver string
 }
+
 func New(ctx context.Context, driver, dsn string, maxOpen, maxIdle int) (*Store, error) {
 	st, err := Open(driver, dsn, maxOpen, maxIdle)
 	if err != nil {
@@ -150,7 +155,7 @@ func scanSupplier(sc func(...any) error) (*model.Supplier, error) {
 func scanLocation(sc func(...any) error) (*model.Location, error) {
 	var l model.Location
 	var da sql.NullString
-	if err := sc(&l.ID, &l.Code, &l.Name, &l.Description, &l.CreatedAt, &l.UpdatedAt, &da); err != nil {
+	if err := sc(&l.ID, &l.Code, &l.Name, &l.Description, &l.Enabled, &l.Quarantine, &l.CreatedAt, &l.UpdatedAt, &da); err != nil {
 		return nil, err
 	}
 	if da.Valid {
@@ -190,9 +195,11 @@ func scanBatch(sc func(...any) error) (*model.Batch, error) {
 	}
 	return &b, nil
 }
+
 const batchDetailCols = "b.id, b.product_id, b.batch_no, b.location_id, b.supplier_id, b.quantity, " +
 	"b.production_date, b.expiry_date, b.created_at, b.updated_at, b.deleted_at, " +
 	"p.code, p.name, c.name, l.name, su.name"
+
 func scanBatchDetail(sc func(...any) error) (*model.BatchDetail, error) {
 	var d model.BatchDetail
 	var sid sql.NullInt64
@@ -222,11 +229,61 @@ func scanAudit(sc func(...any) error) (*model.AuditLog, error) {
 	var a model.AuditLog
 	return &a, sc(&a.ID, &a.EntityType, &a.EntityID, &a.Action, &a.Field, &a.OldValue, &a.NewValue, &a.Operator, &a.CreatedAt)
 }
+func scanTransfer(sc func(...any) error) (*model.Transfer, error) {
+	var t model.Transfer
+	var confirmedAt, cancelledAt sql.NullString
+	if err := sc(&t.ID, &t.TransferNo, &t.BatchID, &t.ProductID, &t.FromLocationID, &t.ToLocationID,
+		&t.Quantity, &t.Reason, &t.Operator, &t.Status, &t.CreatedAt, &t.UpdatedAt, &confirmedAt, &cancelledAt); err != nil {
+		return nil, err
+	}
+	if confirmedAt.Valid {
+		s := confirmedAt.String
+		t.ConfirmedAt = &s
+	}
+	if cancelledAt.Valid {
+		s := cancelledAt.String
+		t.CancelledAt = &s
+	}
+	return &t, nil
+}
+
+const transferCols = "id, transfer_no, batch_id, product_id, from_location_id, to_location_id, " +
+	"quantity, reason, operator, status, created_at, updated_at, confirmed_at, cancelled_at"
+const transferFrom = "transfers t " +
+	"LEFT JOIN products p ON p.id=t.product_id " +
+	"LEFT JOIN batches b ON b.id=t.batch_id " +
+	"LEFT JOIN locations lf ON lf.id=t.from_location_id " +
+	"LEFT JOIN locations lt ON lt.id=t.to_location_id"
+const transferDetailCols = "t.id, t.transfer_no, t.batch_id, t.product_id, t.from_location_id, t.to_location_id, " +
+	"t.quantity, t.reason, t.operator, t.status, t.created_at, t.updated_at, t.confirmed_at, t.cancelled_at, " +
+	"p.code, p.name, b.batch_no, b.expiry_date, lf.code, lf.name, lt.code, lt.name"
+
+func scanTransferDetail(sc func(...any) error) (*model.TransferDetail, error) {
+	var d model.TransferDetail
+	var confirmedAt, cancelledAt sql.NullString
+	if err := sc(&d.ID, &d.TransferNo, &d.BatchID, &d.ProductID, &d.FromLocationID, &d.ToLocationID,
+		&d.Quantity, &d.Reason, &d.Operator, &d.Status, &d.CreatedAt, &d.UpdatedAt, &confirmedAt, &cancelledAt,
+		&d.ProductCode, &d.ProductName, &d.BatchNo, &d.ExpiryDate,
+		&d.FromLocationCode, &d.FromLocationName, &d.ToLocationCode, &d.ToLocationName); err != nil {
+		return nil, err
+	}
+	if confirmedAt.Valid {
+		s := confirmedAt.String
+		d.ConfirmedAt = &s
+	}
+	if cancelledAt.Valid {
+		s := cancelledAt.String
+		d.CancelledAt = &s
+	}
+	return &d, nil
+}
+
 const batchFrom = "batches b " +
 	"LEFT JOIN products p ON p.id=b.product_id " +
 	"LEFT JOIN categories c ON c.id=p.category_id " +
 	"LEFT JOIN locations l ON l.id=b.location_id " +
 	"LEFT JOIN suppliers su ON su.id=b.supplier_id"
+
 func (s *Store) CreateCategory(ctx context.Context, c *model.Category) error {
 	res, err := s.q.ExecContext(ctx, "INSERT INTO categories (name, description, created_at, updated_at, deleted_at) VALUES (?,?,?,?,NULL)", c.Name, c.Description, c.CreatedAt, c.UpdatedAt)
 	return setID(res, err, &c.ID)
@@ -266,21 +323,21 @@ func (s *Store) SoftDeleteSupplier(ctx context.Context, id int64, ts string) err
 	return assertOne(res, err, "supplier")
 }
 func (s *Store) CreateLocation(ctx context.Context, l *model.Location) error {
-	res, err := s.q.ExecContext(ctx, "INSERT INTO locations (code, name, description, created_at, updated_at, deleted_at) VALUES (?,?,?,?,?,NULL)", l.Code, l.Name, l.Description, l.CreatedAt, l.UpdatedAt)
+	res, err := s.q.ExecContext(ctx, "INSERT INTO locations (code, name, description, enabled, quarantine, created_at, updated_at, deleted_at) VALUES (?,?,?,?,?,?,?,NULL)", l.Code, l.Name, l.Description, l.Enabled, l.Quarantine, l.CreatedAt, l.UpdatedAt)
 	return setID(res, err, &l.ID)
 }
 func (s *Store) GetLocation(ctx context.Context, id int64) (*model.Location, error) {
-	return scanLocation(s.q.QueryRowContext(ctx, "SELECT id, code, name, description, created_at, updated_at, deleted_at FROM locations WHERE id=? AND deleted_at IS NULL", id).Scan)
+	return scanLocation(s.q.QueryRowContext(ctx, "SELECT id, code, name, description, enabled, quarantine, created_at, updated_at, deleted_at FROM locations WHERE id=? AND deleted_at IS NULL", id).Scan)
 }
 func (s *Store) LocationCodeExists(ctx context.Context, code string, excludeID int64) (bool, error) {
 	return existsCount(s.q.QueryRowContext(ctx, "SELECT COUNT(*) FROM locations WHERE code=? AND deleted_at IS NULL AND id<>?", code, excludeID).Scan)
 }
 func (s *Store) ListLocations(ctx context.Context, pq model.PageQuery, keyword string) ([]*model.Location, int64, error) {
 	where, args := softWhere2("code", "name", keyword)
-	return paginated(ctx, s.q, "id, code, name, description, created_at, updated_at, deleted_at", "locations", where, args, pq, scanLocation)
+	return paginated(ctx, s.q, "id, code, name, description, enabled, quarantine, created_at, updated_at, deleted_at", "locations", where, args, pq, scanLocation)
 }
 func (s *Store) UpdateLocation(ctx context.Context, l *model.Location) error {
-	res, err := s.q.ExecContext(ctx, "UPDATE locations SET code=?, name=?, description=?, updated_at=? WHERE id=? AND deleted_at IS NULL", l.Code, l.Name, l.Description, l.UpdatedAt, l.ID)
+	res, err := s.q.ExecContext(ctx, "UPDATE locations SET code=?, name=?, description=?, enabled=?, quarantine=?, updated_at=? WHERE id=? AND deleted_at IS NULL", l.Code, l.Name, l.Description, l.Enabled, l.Quarantine, l.UpdatedAt, l.ID)
 	return assertOne(res, err, "location")
 }
 func (s *Store) SoftDeleteLocation(ctx context.Context, id int64, ts string) error {
@@ -451,6 +508,15 @@ func (s *Store) SoftDeleteBatch(ctx context.Context, id int64, ts string) error 
 	res, err := s.q.ExecContext(ctx, "UPDATE batches SET deleted_at=?, updated_at=? WHERE id=? AND deleted_at IS NULL AND quantity<=0", ts, ts, id)
 	return assertOne(res, err, "batch")
 }
+func (s *Store) GetBatchForUpdate(ctx context.Context, id int64) (*model.Batch, error) {
+	return scanBatch(s.q.QueryRowContext(ctx, "SELECT id, product_id, batch_no, location_id, supplier_id, quantity, production_date, expiry_date, created_at, updated_at, deleted_at FROM batches WHERE id=? AND deleted_at IS NULL"+s.lockSuffix(), id).Scan)
+}
+func (s *Store) FindActiveBatch(ctx context.Context, productID int64, batchNo string, locationID int64) (*model.Batch, error) {
+	return scanBatch(s.q.QueryRowContext(ctx, "SELECT id, product_id, batch_no, location_id, supplier_id, quantity, production_date, expiry_date, created_at, updated_at, deleted_at FROM batches WHERE product_id=? AND batch_no=? AND location_id=? AND deleted_at IS NULL", productID, batchNo, locationID).Scan)
+}
+func (s *Store) FindActiveBatchForUpdate(ctx context.Context, productID int64, batchNo string, locationID int64) (*model.Batch, error) {
+	return scanBatch(s.q.QueryRowContext(ctx, "SELECT id, product_id, batch_no, location_id, supplier_id, quantity, production_date, expiry_date, created_at, updated_at, deleted_at FROM batches WHERE product_id=? AND batch_no=? AND location_id=? AND deleted_at IS NULL"+s.lockSuffix(), productID, batchNo, locationID).Scan)
+}
 func (s *Store) CreateFlow(ctx context.Context, f *model.Flow) error {
 	res, err := s.q.ExecContext(ctx, "INSERT INTO flows (batch_id, product_id, flow_type, quantity, balance_after, reason, operator, ref_no, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
 		f.BatchID, f.ProductID, f.FlowType, f.Quantity, f.BalanceAfter, f.Reason, f.Operator, f.RefNo, f.CreatedAt)
@@ -529,6 +595,103 @@ func (s *Store) ExpiringSoon(ctx context.Context, today, upto string) ([]*model.
 }
 func (s *Store) ExpiredNonZero(ctx context.Context, today string) ([]*model.BatchDetail, error) {
 	return s.reportBatches(ctx, "b.deleted_at IS NULL AND b.quantity>0 AND b.expiry_date<? ORDER BY b.expiry_date ASC, b.id ASC", today, today, today)
+}
+func (s *Store) CreateTransfer(ctx context.Context, t *model.Transfer) error {
+	res, err := s.q.ExecContext(ctx, "INSERT INTO transfers (transfer_no, batch_id, product_id, from_location_id, to_location_id, quantity, reason, operator, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+		t.TransferNo, t.BatchID, t.ProductID, t.FromLocationID, t.ToLocationID, t.Quantity, t.Reason, t.Operator, t.Status, t.CreatedAt, t.UpdatedAt)
+	return setID(res, err, &t.ID)
+}
+func (s *Store) GetTransfer(ctx context.Context, id int64) (*model.TransferDetail, error) {
+	return scanTransferDetail(s.q.QueryRowContext(ctx, "SELECT "+transferDetailCols+" FROM "+transferFrom+" WHERE t.id=?", id).Scan)
+}
+func (s *Store) GetTransferForUpdate(ctx context.Context, id int64) (*model.Transfer, error) {
+	return scanTransfer(s.q.QueryRowContext(ctx, "SELECT "+transferCols+" FROM transfers WHERE id=?"+s.lockSuffix(), id).Scan)
+}
+func (s *Store) ListTransfers(ctx context.Context, f model.TransferFilter) ([]*model.TransferDetail, int64, error) {
+	f.PageQuery = normalizePage(f.PageQuery)
+	where, args := "1=1", []any{}
+	if f.Status != "" {
+		where += " AND t.status=?"
+		args = append(args, f.Status)
+	}
+	if f.BatchID != nil {
+		where += " AND t.batch_id=?"
+		args = append(args, *f.BatchID)
+	}
+	if f.ProductID != nil {
+		where += " AND t.product_id=?"
+		args = append(args, *f.ProductID)
+	}
+	if f.FromLocationID != nil {
+		where += " AND t.from_location_id=?"
+		args = append(args, *f.FromLocationID)
+	}
+	if f.ToLocationID != nil {
+		where += " AND t.to_location_id=?"
+		args = append(args, *f.ToLocationID)
+	}
+	if tn := strings.TrimSpace(f.TransferNo); tn != "" {
+		where += " AND t.transfer_no LIKE ?"
+		args = append(args, "%"+tn+"%")
+	}
+	if f.DateFrom != "" {
+		where += " AND t.created_at>=?"
+		args = append(args, f.DateFrom)
+	}
+	if f.DateTo != "" {
+		where += " AND t.created_at<=?"
+		args = append(args, f.DateTo)
+	}
+	var total int64
+	if err := s.q.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+transferFrom+" WHERE "+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	dataArgs := append(append([]any{}, args...), f.PageSize, f.Offset())
+	rows, err := s.q.QueryContext(ctx, "SELECT "+transferDetailCols+" FROM "+transferFrom+" WHERE "+where+" ORDER BY t.id DESC LIMIT ? OFFSET ?", dataArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]*model.TransferDetail, 0)
+	for rows.Next() {
+		d, err := scanTransferDetail(rows.Scan)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, d)
+	}
+	return out, total, rows.Err()
+}
+func (s *Store) UpdateTransferStatus(ctx context.Context, id int64, status model.TransferStatus, ts string) error {
+	var q string
+	var args []any
+	switch status {
+	case model.TransferConfirmed:
+		q = "UPDATE transfers SET status=?, confirmed_at=?, updated_at=? WHERE id=? AND status=?"
+		args = []any{status, ts, ts, id, model.TransferPending}
+	case model.TransferCancelled:
+		q = "UPDATE transfers SET status=?, cancelled_at=?, updated_at=? WHERE id=? AND status=?"
+		args = []any{status, ts, ts, id, model.TransferPending}
+	default:
+		return model.ErrConflict("invalid transfer status transition")
+	}
+	res, err := s.q.ExecContext(ctx, q, args...)
+	return assertOne(res, err, "transfer")
+}
+func (s *Store) TransferStats(ctx context.Context) (*model.TransferStats, error) {
+	q := "SELECT COUNT(*), " +
+		"COALESCE(SUM(CASE WHEN status=? THEN 1 ELSE 0 END),0), " +
+		"COALESCE(SUM(CASE WHEN status=? THEN 1 ELSE 0 END),0), " +
+		"COALESCE(SUM(CASE WHEN status=? THEN 1 ELSE 0 END),0), " +
+		"COALESCE(SUM(CASE WHEN status=? THEN quantity ELSE 0 END),0) " +
+		"FROM transfers"
+	var st model.TransferStats
+	if err := s.q.QueryRowContext(ctx, q,
+		model.TransferPending, model.TransferConfirmed, model.TransferCancelled, model.TransferConfirmed).Scan(
+		&st.Total, &st.Pending, &st.Confirmed, &st.Cancelled, &st.TotalQuantity); err != nil {
+		return nil, err
+	}
+	return &st, nil
 }
 func (s *Store) reportBatches(ctx context.Context, where string, args ...any) ([]*model.BatchDetail, error) {
 	rows, err := s.q.QueryContext(ctx, "SELECT "+batchDetailCols+" FROM "+batchFrom+" WHERE "+where, args...)

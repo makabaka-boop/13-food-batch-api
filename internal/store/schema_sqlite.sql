@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS locations (
   code        TEXT NOT NULL,
   name        TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
+  enabled     INTEGER NOT NULL DEFAULT 1,
+  quarantine  INTEGER NOT NULL DEFAULT 0,
   created_at  TEXT NOT NULL,
   updated_at  TEXT NOT NULL,
   deleted_at  TEXT
@@ -78,3 +80,24 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   operator    TEXT NOT NULL DEFAULT '',
   created_at  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS transfers (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  transfer_no      TEXT NOT NULL UNIQUE,
+  batch_id         INTEGER NOT NULL,
+  product_id       INTEGER NOT NULL,
+  from_location_id INTEGER NOT NULL,
+  to_location_id   INTEGER NOT NULL,
+  quantity         INTEGER NOT NULL,
+  reason           TEXT NOT NULL DEFAULT '',
+  operator         TEXT NOT NULL DEFAULT '',
+  status           TEXT NOT NULL,
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL,
+  confirmed_at     TEXT,
+  cancelled_at     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_transfers_status ON transfers(status);
+CREATE INDEX IF NOT EXISTS idx_transfers_batch ON transfers(batch_id);
+CREATE INDEX IF NOT EXISTS idx_transfers_from_location ON transfers(from_location_id);
+CREATE INDEX IF NOT EXISTS idx_transfers_to_location ON transfers(to_location_id);
+CREATE INDEX IF NOT EXISTS idx_transfers_created ON transfers(created_at);

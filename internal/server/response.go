@@ -1,12 +1,14 @@
 package server
+
 import (
 	"encoding/json"
 	"errors"
+	"foodbatch/internal/model"
 	"log/slog"
 	"net/http"
 	"strconv"
-	"foodbatch/internal/model"
 )
+
 type envelope struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
@@ -19,6 +21,7 @@ type paged struct {
 	Page  int   `json:"page"`
 	Size  int   `json:"page_size"`
 }
+
 func writeOK(w http.ResponseWriter, data any) {
 	writeJSON(w, http.StatusOK, envelope{Code: "OK", Message: "success", Data: data})
 }
@@ -54,7 +57,8 @@ func httpStatusFor(c model.ErrorCode) int {
 		return http.StatusBadRequest
 	case model.CodeNotFound:
 		return http.StatusNotFound
-	case model.CodeConflict, model.CodeInsufficientStock, model.CodeExpiredBatch, model.CodeNotEmpty:
+	case model.CodeConflict, model.CodeInsufficientStock, model.CodeExpiredBatch, model.CodeNotEmpty,
+		model.CodeDisabledLocation, model.CodeTransferConfirmed:
 		return http.StatusConflict
 	default:
 		return http.StatusInternalServerError
