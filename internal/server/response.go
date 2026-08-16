@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"foodbatch/internal/model"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -71,6 +72,23 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
+		writeJSON(w, http.StatusBadRequest, envelope{
+			Code: string(model.CodeInvalid), Message: "invalid JSON body", Details: err.Error(),
+		})
+		return false
+	}
+	return true
+}
+func readOptionalJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	if r.Body == nil {
+		return true
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		if errors.Is(err, io.EOF) {
+			return true
+		}
 		writeJSON(w, http.StatusBadRequest, envelope{
 			Code: string(model.CodeInvalid), Message: "invalid JSON body", Details: err.Error(),
 		})

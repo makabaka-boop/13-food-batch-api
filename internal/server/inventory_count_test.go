@@ -80,10 +80,14 @@ type countEnvelope struct {
 func countRequest(t *testing.T, h http.Handler, method, path string, body any, operator string, status int) countEnvelope {
 	t.Helper()
 	var raw []byte
+	var reader io.Reader
 	if body != nil {
 		raw, _ = json.Marshal(body)
+		reader = bytes.NewReader(raw)
+	} else {
+		reader = io.NopCloser(bytes.NewReader(nil))
 	}
-	req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+	req := httptest.NewRequest(method, path, reader)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

@@ -314,6 +314,23 @@ func TestInventoryCountSnapshotAndSubmit(t *testing.T) {
 		t.Fatalf("summary mismatch: %+v", summary)
 	}
 }
+func TestInventoryCountNumberContinuesAfterServiceRestart(t *testing.T) {
+	svc, st := newTestService(t)
+	ctx := context.Background()
+	_, _, locID, _ := seed(t, svc)
+	first, err := svc.CreateInventoryCount(ctx, model.CreateInventoryCountInput{LocationID: locID, Operator: "leader"})
+	mustNoErr(t, "create first count", err)
+
+	restarted := New(st).WithClock(fixedNow)
+	second, err := restarted.CreateInventoryCount(ctx, model.CreateInventoryCountInput{LocationID: locID, Operator: "leader"})
+	mustNoErr(t, "create count after restart", err)
+	var firstSequence, secondSequence int64
+	_, firstScanErr := fmt.Sscanf(first.TaskNo, "COUNT-2026-08-16-%d", &firstSequence)
+	_, secondScanErr := fmt.Sscanf(second.TaskNo, "COUNT-2026-08-16-%d", &secondSequence)
+	if firstScanErr != nil || secondScanErr != nil || secondSequence != firstSequence+1 {
+		t.Fatalf("unexpected count task numbers: first=%s second=%s", first.TaskNo, second.TaskNo)
+	}
+}
 func TestInventoryCountValidationAndVoid(t *testing.T) {
 	svc, _ := newTestService(t)
 	ctx := context.Background()

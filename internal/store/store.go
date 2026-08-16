@@ -8,6 +8,7 @@ import (
 	"foodbatch/internal/model"
 	_ "github.com/go-sql-driver/mysql" // mysql driver (production)
 	_ "modernc.org/sqlite"
+	"strconv"
 	"strings"
 )
 
@@ -592,6 +593,25 @@ func (s *Store) CreateCountTask(ctx context.Context, task *model.InventoryCountT
 	res, err := s.q.ExecContext(ctx, "INSERT INTO inventory_count_tasks (task_no, location_id, snapshot_at, operator, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
 		task.TaskNo, task.LocationID, task.SnapshotAt, task.Operator, task.Status, task.CreatedAt, task.UpdatedAt)
 	return setID(res, err, &task.ID)
+}
+func (s *Store) MaxCountTaskSequence(ctx context.Context, prefix string) (int64, error) {
+	rows, err := s.q.QueryContext(ctx, "SELECT task_no FROM inventory_count_tasks WHERE task_no LIKE ?", prefix+"%")
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var maxSequence int64
+	for rows.Next() {
+		var taskNo string
+		if err := rows.Scan(&taskNo); err != nil {
+			return 0, err
+		}
+		sequence, err := strconv.ParseInt(strings.TrimPrefix(taskNo, prefix), 10, 64)
+		if err == nil && sequence > maxSequence {
+			maxSequence = sequence
+		}
+	}
+	return maxSequence, rows.Err()
 }
 func (s *Store) CreateCountItem(ctx context.Context, item *model.InventoryCountItem) error {
 	res, err := s.q.ExecContext(ctx, "INSERT INTO inventory_count_items (task_id, batch_id, product_id, batch_no, book_quantity, actual_quantity, difference, remark, created_at, updated_at) VALUES (?,?,?,?,?,NULL,NULL,?,?,?)",

@@ -263,7 +263,7 @@ func (h *Handler) inventoryCountAction(w http.ResponseWriter, r *http.Request, f
 	var body struct {
 		Operator string `json:"operator"`
 	}
-	if !readJSON(w, r, &body) {
+	if !readOptionalJSON(w, r, &body) {
 		return
 	}
 	if body.Operator == "" {

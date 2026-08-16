@@ -26,6 +26,22 @@ func (s *Service) nowDT() string      { return s.now().Format("2006-01-02 15:04:
 func (s *Service) newRefNo(prefix string) string {
 	return fmt.Sprintf("%s-%s-%d", prefix, s.todayStr(), s.refSeq.Add(1))
 }
+func (s *Service) nextCountTaskNo(ctx context.Context, tx *store.Store) (string, error) {
+	prefix := fmt.Sprintf("COUNT-%s-", s.todayStr())
+	databaseMax, err := tx.MaxCountTaskSequence(ctx, prefix)
+	if err != nil {
+		return "", err
+	}
+	for {
+		current := s.refSeq.Load()
+		if current >= databaseMax {
+			return fmt.Sprintf("%s%d", prefix, s.refSeq.Add(1)), nil
+		}
+		if s.refSeq.CompareAndSwap(current, databaseMax) {
+			return fmt.Sprintf("%s%d", prefix, s.refSeq.Add(1)), nil
+		}
+	}
+}
 func (s *Service) CreateCategory(ctx context.Context, in model.CreateCategoryInput, _ string) (*model.Category, error) {
 	if in.Name = model.Normalize(in.Name); in.Name == "" {
 		return nil, model.ErrInvalid("类别名称不能为空", nil)
@@ -604,13 +620,18 @@ func (s *Service) CreateInventoryCount(ctx context.Context, in model.CreateInven
 		return nil, countNotFound(err, "location", in.LocationID)
 	}
 	now := s.nowDT()
-	task := &model.InventoryCountTask{TaskNo: s.newRefNo("COUNT"), LocationID: in.LocationID, SnapshotAt: now,
+	task := &model.InventoryCountTask{LocationID: in.LocationID, SnapshotAt: now,
 		Operator: in.Operator, Status: model.CountPending, CreatedAt: now, UpdatedAt: now}
 	err := s.store.InTx(ctx, func(tx *store.Store) error {
 		batches, err := tx.ListLocationBatches(ctx, in.LocationID)
 		if err != nil {
 			return err
 		}
+		taskNo, err := s.nextCountTaskNo(ctx, tx)
+		if err != nil {
+			return err
+		}
+		task.TaskNo = taskNo
 		if err := tx.CreateCountTask(ctx, task); err != nil {
 			return err
 		}
