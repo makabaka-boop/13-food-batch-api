@@ -8,7 +8,9 @@ import (
 	"foodbatch/internal/model"
 	_ "github.com/go-sql-driver/mysql" // mysql driver (production)
 	_ "modernc.org/sqlite"
+	"strconv"
 	"strings"
+	"time"
 )
 
 //go:embed schema_mysql.sql
@@ -575,6 +577,37 @@ func (s *Store) CreateSupplierReturn(ctx context.Context, r *model.SupplierRetur
 		r.ReturnNo, r.ExternalReturnNo, r.SupplierID, r.BatchID, r.Quantity, r.Reason, r.ExpiredNote, r.Operator, r.Status, r.CreatedAt, r.UpdatedAt)
 	return setID(res, err, &r.ID)
 }
+
+// MaxReturnNoSeq returns the highest numeric suffix among supplier return
+// numbers of the form "<prefix>-<date>-<seq>" persisted for the given date,
+// or 0 when none exist. It lets the service keep its in-process counter ahead
+// of persisted data so a same-day restart cannot reuse an existing number.
+func (s *Store) MaxReturnNoSeq(ctx context.Context, prefix, date string) (int64, error) {
+	rows, err := s.q.QueryContext(ctx, "SELECT return_no FROM supplier_returns WHERE return_no LIKE ?", prefix+"-"+date+"-%")
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var max int64
+	for rows.Next() {
+		var rn string
+		if err := rows.Scan(&rn); err != nil {
+			return 0, err
+		}
+		seq := strings.TrimPrefix(rn, prefix+"-"+date+"-")
+		if seq == rn {
+			continue // not the expected prefix/date shape
+		}
+		n, err := strconv.ParseInt(seq, 10, 64)
+		if err != nil {
+			continue
+		}
+		if n > max {
+			max = n
+		}
+	}
+	return max, rows.Err()
+}
 func (s *Store) SupplierReturnExternalNoExists(ctx context.Context, externalNo string, excludeID int64) (bool, error) {
 	return existsCount(s.q.QueryRowContext(ctx, "SELECT COUNT(*) FROM supplier_returns WHERE external_return_no=? AND id<>?", externalNo, excludeID).Scan)
 }
@@ -627,7 +660,7 @@ func (s *Store) ListSupplierReturns(ctx context.Context, f model.SupplierReturnF
 	}
 	if f.DateTo != "" {
 		where += " AND r.created_at<=?"
-		args = append(args, f.DateTo)
+		args = append(args, dateUpperBound(f.DateTo))
 	}
 	from := "supplier_returns r JOIN suppliers su ON su.id=r.supplier_id JOIN batches b ON b.id=r.batch_id JOIN products p ON p.id=b.product_id"
 	var total int64
@@ -661,7 +694,7 @@ func (s *Store) SupplierReturnRanking(ctx context.Context, from, to string, limi
 	}
 	if to != "" {
 		q += " AND r.confirmed_at<=?"
-		args = append(args, to)
+		args = append(args, dateUpperBound(to))
 	}
 	q += " WHERE su.deleted_at IS NULL GROUP BY su.id, su.name ORDER BY SUM(r.quantity) DESC, su.id ASC"
 	if limit > 0 {
@@ -790,6 +823,17 @@ func normalizePage(pq model.PageQuery) model.PageQuery {
 		pq.PageSize = 20
 	}
 	return pq
+}
+
+// dateUpperBound extends a date-only upper bound (YYYY-MM-DD) to the final
+// second of that calendar day so that <= comparisons include records stamped
+// later the same day instead of only at midnight. Values already carrying a
+// time component are returned unchanged.
+func dateUpperBound(v string) string {
+	if t, err := time.Parse("2006-01-02", strings.TrimSpace(v)); err == nil {
+		return t.Format("2006-01-02") + " 23:59:59"
+	}
+	return v
 }
 func setID(res sql.Result, err error, id *int64) error {
 	if err != nil {

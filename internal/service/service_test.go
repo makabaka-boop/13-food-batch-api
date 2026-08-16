@@ -401,3 +401,123 @@ func TestHealthAndMigration(t *testing.T) {
 }
 func ptr(s string) *string { return &s }
 func intPtr(v int) *int    { return &v }
+
+// seedSupplierReturn inserts a supplier return row directly through the store
+// with an explicit return number, created_at and (optionally) confirmed_at.
+// It is used to plant preexisting identifiers and timestamps without going
+// through the service counter, so tests can model restart/gap scenarios.
+func seedSupplierReturn(t *testing.T, st *store.Store, ctx context.Context, returnNo, extNo string, supID, batchID int64, created, confirmedAt string) *model.SupplierReturn {
+	t.Helper()
+	r := &model.SupplierReturn{
+		ReturnNo:         returnNo,
+		ExternalReturnNo: extNo,
+		SupplierID:       supID,
+		BatchID:          batchID,
+		Quantity:         1,
+		Reason:           "seed",
+		Operator:         "seed",
+		Status:           model.SupplierReturnPending,
+		CreatedAt:        created,
+		UpdatedAt:        created,
+	}
+	mustNoErr(t, "seed "+returnNo, st.CreateSupplierReturn(ctx, r))
+	if confirmedAt != "" {
+		mustNoErr(t, "confirm "+returnNo, st.UpdateSupplierReturnStatus(ctx, r.ID, model.SupplierReturnConfirmed, confirmedAt))
+	}
+	return r
+}
+
+// TestSupplierReturnNoSurvivesRestart proves the internal return number does
+// not reset to 1 after a same-day process restart. Preexisting numbers carry
+// gaps (2,4,5,6 missing) so the next number must be derived from the max
+// persisted suffix (7), not from a count or a contiguous assumption.
+func TestSupplierReturnNoSurvivesRestart(t *testing.T) {
+	svc, st := newTestService(t)
+	ctx := context.Background()
+	_, supID, locID, prodID := seed(t, svc)
+	batch := inbound(t, svc, prodID, locID, supID, "SEED", "2026-08-01", "2026-09-01", 100)
+
+	// Preexisting return numbers for today with non-contiguous suffixes; max is 7.
+	for i, rn := range []string{"SRET-2026-08-16-1", "SRET-2026-08-16-3", "SRET-2026-08-16-7"} {
+		seedSupplierReturn(t, st, ctx, rn, fmt.Sprintf("EXT-SEED-%d", i+1), supID, batch.ID, "2026-08-16 08:00:00", "")
+	}
+
+	// Simulate a same-day restart: a brand-new Service whose in-process counter
+	// is zero, sharing the same persisted store.
+	restarted := svc.WithClock(fixedNow)
+	r, err := restarted.CreateSupplierReturn(ctx, model.CreateSupplierReturnInput{
+		ExternalReturnNo: "EXT-NEW-1", SupplierID: supID, BatchID: batch.ID,
+		Quantity: 2, Reason: "新增退货", Operator: "buyer01",
+	}, "")
+	mustNoErr(t, "create return after restart", err)
+	want := "SRET-2026-08-16-8"
+	if r.ReturnNo != want {
+		t.Fatalf("return no after restart=%s, want %s (must continue past max seeded suffix 7)", r.ReturnNo, want)
+	}
+	// The newly issued number must not duplicate any preexisting one.
+	for _, existing := range []string{"SRET-2026-08-16-1", "SRET-2026-08-16-3", "SRET-2026-08-16-7"} {
+		if r.ReturnNo == existing {
+			t.Fatalf("return no %s collides with a preexisting number", r.ReturnNo)
+		}
+	}
+}
+
+// TestSupplierReturnListDateToUpperBound proves a date-only date_to includes
+// returns created during the final calendar day (not only midnight) while
+// excluding records from the next day.
+func TestSupplierReturnListDateToUpperBound(t *testing.T) {
+	svc, st := newTestService(t)
+	ctx := context.Background()
+	_, supID, locID, prodID := seed(t, svc)
+	batch := inbound(t, svc, prodID, locID, supID, "DT", "2026-08-01", "2026-09-01", 100)
+
+	seedSupplierReturn(t, st, ctx, "SRET-D1", "EXT-D1", supID, batch.ID, "2026-08-30 10:00:00", "")
+	seedSupplierReturn(t, st, ctx, "SRET-D2", "EXT-D2", supID, batch.ID, "2026-08-31 14:30:00", "") // final day, daytime
+	seedSupplierReturn(t, st, ctx, "SRET-D3", "EXT-D3", supID, batch.ID, "2026-09-01 09:00:00", "") // next day
+
+	items, total, err := svc.ListSupplierReturns(ctx, model.SupplierReturnFilter{DateTo: "2026-08-31"})
+	mustNoErr(t, "list returns with date_to", err)
+	if total != 2 || len(items) != 2 {
+		t.Fatalf("date_to=2026-08-31 should include Aug30 + Aug31 daytime, got total=%d items=%+v", total, items)
+	}
+	nos := make(map[string]bool, len(items))
+	for _, it := range items {
+		nos[it.ReturnNo] = true
+	}
+	if !nos["SRET-D2"] {
+		t.Fatalf("Aug 31 daytime return must be included by date_to=2026-08-31, got %v", nos)
+	}
+	if nos["SRET-D3"] {
+		t.Fatalf("Sep 01 return must be excluded by date_to=2026-08-31, got %v", nos)
+	}
+}
+
+// TestSupplierReturnRankingDateToUpperBound proves the ranking's date-only `to`
+// bound counts returns confirmed during the final calendar day while excluding
+// those confirmed on the next day.
+func TestSupplierReturnRankingDateToUpperBound(t *testing.T) {
+	svc, st := newTestService(t)
+	ctx := context.Background()
+	_, supID, locID, prodID := seed(t, svc)
+	batch := inbound(t, svc, prodID, locID, supID, "RK", "2026-08-01", "2026-09-01", 100)
+
+	seedSupplierReturn(t, st, ctx, "SRET-R1", "EXT-R1", supID, batch.ID, "2026-08-30 10:00:00", "2026-08-30 10:00:00")
+	seedSupplierReturn(t, st, ctx, "SRET-R2", "EXT-R2", supID, batch.ID, "2026-08-31 14:30:00", "2026-08-31 14:30:00") // final day, daytime
+	seedSupplierReturn(t, st, ctx, "SRET-R3", "EXT-R3", supID, batch.ID, "2026-09-01 09:00:00", "2026-09-01 09:00:00") // next day
+
+	rank, err := svc.SupplierReturnRanking(ctx, "", "2026-08-31", 10)
+	mustNoErr(t, "ranking with to=2026-08-31", err)
+	if len(rank) != 1 || rank[0].SupplierID != supID {
+		t.Fatalf("expected the seeded supplier in ranking, got %+v", rank)
+	}
+	if rank[0].ReturnQuantity != 2 || rank[0].ReturnCount != 2 {
+		t.Fatalf("to=2026-08-31 should count Aug30 + Aug31 daytime (qty 2, count 2), got %+v", rank[0])
+	}
+
+	// Sanity: without the upper bound all three confirmed returns are counted.
+	rank, err = svc.SupplierReturnRanking(ctx, "", "", 10)
+	mustNoErr(t, "ranking without bound", err)
+	if rank[0].ReturnQuantity != 3 || rank[0].ReturnCount != 3 {
+		t.Fatalf("no bound should count all 3 confirmed returns, got %+v", rank[0])
+	}
+}

@@ -26,6 +26,28 @@ func (s *Service) nowDT() string      { return s.now().Format("2006-01-02 15:04:
 func (s *Service) newRefNo(prefix string) string {
 	return fmt.Sprintf("%s-%s-%d", prefix, s.todayStr(), s.refSeq.Add(1))
 }
+
+// nextReturnNo issues a supplier return number that never collides with an
+// existing one, even after a same-day process restart. It seeds the in-process
+// counter from the highest sequence already persisted for today, then advances
+// it atomically so concurrent requests within the process stay unique too. The
+// counter is only ever raised (never lowered) to avoid clobbering progress made
+// by other in-flight requests.
+func (s *Service) nextReturnNo(tx *store.Store, ctx context.Context) string {
+	date := s.todayStr()
+	if max, err := tx.MaxReturnNoSeq(ctx, "SRET", date); err == nil {
+		for {
+			cur := s.refSeq.Load()
+			if max <= cur {
+				break
+			}
+			if s.refSeq.CompareAndSwap(cur, max) {
+				break
+			}
+		}
+	}
+	return fmt.Sprintf("SRET-%s-%d", date, s.refSeq.Add(1))
+}
 func (s *Service) CreateCategory(ctx context.Context, in model.CreateCategoryInput, _ string) (*model.Category, error) {
 	if in.Name = model.Normalize(in.Name); in.Name == "" {
 		return nil, model.ErrInvalid("类别名称不能为空", nil)
@@ -600,7 +622,6 @@ func (s *Service) CreateSupplierReturn(ctx context.Context, in model.CreateSuppl
 		in.Operator = model.Normalize(actor)
 	}
 	r := &model.SupplierReturn{
-		ReturnNo:         s.newRefNo("SRET"),
 		ExternalReturnNo: model.Normalize(in.ExternalReturnNo),
 		SupplierID:       in.SupplierID,
 		BatchID:          in.BatchID,
@@ -623,6 +644,7 @@ func (s *Service) CreateSupplierReturn(ctx context.Context, in model.CreateSuppl
 		if exists {
 			return model.ErrConflict("外部退货单号已存在")
 		}
+		r.ReturnNo = s.nextReturnNo(tx, ctx)
 		if err := tx.CreateSupplierReturn(ctx, r); err != nil {
 			return err
 		}
