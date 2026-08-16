@@ -306,6 +306,27 @@ func TestTransferConfirmCreatesTargetAndPairedFlows(t *testing.T) {
 	}
 }
 
+func TestTransferNumberContinuesAfterServiceRestart(t *testing.T) {
+	svc, st := newTestService(t)
+	ctx := context.Background()
+	_, supID, fromID, prodID := seed(t, svc)
+	to, err := svc.CreateLocation(ctx, model.CreateLocationInput{Code: "B-RESTART", Name: "重启测试仓位"}, "tester")
+	mustNoErr(t, "create target", err)
+	source := inbound(t, svc, prodID, fromID, supID, "RESTART", "2026-08-01", "2026-09-01", 10)
+	first, err := svc.CreateTransfer(ctx, model.CreateTransferInput{BatchID: source.ID, ToLocationID: to.ID, Quantity: 1, Reason: "第一次", Operator: "alice"})
+	mustNoErr(t, "create first transfer", err)
+
+	restarted := New(st).WithClock(fixedNow)
+	second, err := restarted.CreateTransfer(ctx, model.CreateTransferInput{BatchID: source.ID, ToLocationID: to.ID, Quantity: 1, Reason: "重启后", Operator: "alice"})
+	mustNoErr(t, "create transfer after restart", err)
+	var firstSequence, secondSequence int64
+	_, firstScanErr := fmt.Sscanf(first.TransferNo, "TR-2026-08-16-%d", &firstSequence)
+	_, secondScanErr := fmt.Sscanf(second.TransferNo, "TR-2026-08-16-%d", &secondSequence)
+	if firstScanErr != nil || secondScanErr != nil || secondSequence != firstSequence+1 {
+		t.Fatalf("unexpected transfer numbers: first=%s second=%s", first.TransferNo, second.TransferNo)
+	}
+}
+
 func TestTransferConfirmMergesTargetBatch(t *testing.T) {
 	svc, st := newTestService(t)
 	ctx := context.Background()
@@ -401,5 +422,32 @@ func TestHealthAndMigration(t *testing.T) {
 	if st.Driver() != "sqlite" {
 		t.Fatalf("expected sqlite driver, got %s", st.Driver())
 	}
+}
+
+func TestMigrationAddsLocationFlagsToExistingTable(t *testing.T) {
+	db, err := sql.Open("sqlite", fmt.Sprintf("file:legacy-locations-%d?mode=memory&cache=shared", testDBSeq.Add(1)))
+	mustNoErr(t, "open sqlite", err)
+	t.Cleanup(func() { _ = db.Close() })
+	_, err = db.Exec(`CREATE TABLE locations (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		code TEXT NOT NULL,
+		name TEXT NOT NULL,
+		description TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL,
+		deleted_at TEXT
+	)`)
+	mustNoErr(t, "create legacy locations", err)
+	_, err = db.Exec("INSERT INTO locations (code, name, created_at, updated_at) VALUES ('A', 'legacy', '2026-08-16', '2026-08-16')")
+	mustNoErr(t, "insert legacy location", err)
+
+	st := store.NewFromDB(db, "sqlite")
+	mustNoErr(t, "migrate legacy schema", st.Migrate(context.Background()))
+	location, err := st.GetLocation(context.Background(), 1)
+	mustNoErr(t, "read migrated location", err)
+	if !location.Enabled || location.Quarantine {
+		t.Fatalf("unexpected migrated flags: enabled=%v quarantine=%v", location.Enabled, location.Quarantine)
+	}
+	mustNoErr(t, "repeat migration", st.Migrate(context.Background()))
 }
 func ptr(s string) *string { return &s }

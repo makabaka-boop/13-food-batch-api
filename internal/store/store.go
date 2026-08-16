@@ -8,6 +8,7 @@ import (
 	"foodbatch/internal/model"
 	_ "github.com/go-sql-driver/mysql" // mysql driver (production)
 	_ "modernc.org/sqlite"
+	"strconv"
 	"strings"
 )
 
@@ -68,7 +69,63 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("migrate: %w", err)
 		}
 	}
+	return s.migrateLocationFlags(ctx)
+}
+
+func (s *Store) migrateLocationFlags(ctx context.Context) error {
+	columns := []struct {
+		name       string
+		sqliteType string
+		mysqlType  string
+	}{
+		{name: "enabled", sqliteType: "INTEGER NOT NULL DEFAULT 1", mysqlType: "TINYINT(1) NOT NULL DEFAULT 1"},
+		{name: "quarantine", sqliteType: "INTEGER NOT NULL DEFAULT 0", mysqlType: "TINYINT(1) NOT NULL DEFAULT 0"},
+	}
+	for _, column := range columns {
+		exists, err := s.locationColumnExists(ctx, column.name)
+		if err != nil {
+			return fmt.Errorf("migrate locations.%s: %w", column.name, err)
+		}
+		if exists {
+			continue
+		}
+		columnType := column.mysqlType
+		if s.driver == "sqlite" {
+			columnType = column.sqliteType
+		}
+		if _, err := s.db.ExecContext(ctx, "ALTER TABLE locations ADD COLUMN "+column.name+" "+columnType); err != nil {
+			return fmt.Errorf("migrate locations.%s: %w", column.name, err)
+		}
+	}
 	return nil
+}
+
+func (s *Store) locationColumnExists(ctx context.Context, column string) (bool, error) {
+	if s.driver == "sqlite" {
+		rows, err := s.db.QueryContext(ctx, "PRAGMA table_info(locations)")
+		if err != nil {
+			return false, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var cid, notNull, primaryKey int
+			var name, columnType string
+			var defaultValue any
+			if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+				return false, err
+			}
+			if name == column {
+				return true, nil
+			}
+		}
+		return false, rows.Err()
+	}
+	var count int
+	err := s.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='locations' AND COLUMN_NAME=?",
+		column,
+	).Scan(&count)
+	return count > 0, err
 }
 func splitSQL(s string) []string {
 	var out []string
@@ -600,6 +657,26 @@ func (s *Store) CreateTransfer(ctx context.Context, t *model.Transfer) error {
 	res, err := s.q.ExecContext(ctx, "INSERT INTO transfers (transfer_no, batch_id, product_id, from_location_id, to_location_id, quantity, reason, operator, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
 		t.TransferNo, t.BatchID, t.ProductID, t.FromLocationID, t.ToLocationID, t.Quantity, t.Reason, t.Operator, t.Status, t.CreatedAt, t.UpdatedAt)
 	return setID(res, err, &t.ID)
+}
+
+func (s *Store) MaxTransferSequence(ctx context.Context, prefix string) (int64, error) {
+	rows, err := s.q.QueryContext(ctx, "SELECT transfer_no FROM transfers WHERE transfer_no LIKE ?", prefix+"%")
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var maxSequence int64
+	for rows.Next() {
+		var transferNo string
+		if err := rows.Scan(&transferNo); err != nil {
+			return 0, err
+		}
+		sequence, err := strconv.ParseInt(strings.TrimPrefix(transferNo, prefix), 10, 64)
+		if err == nil && sequence > maxSequence {
+			maxSequence = sequence
+		}
+	}
+	return maxSequence, rows.Err()
 }
 func (s *Store) GetTransfer(ctx context.Context, id int64) (*model.TransferDetail, error) {
 	return scanTransferDetail(s.q.QueryRowContext(ctx, "SELECT "+transferDetailCols+" FROM "+transferFrom+" WHERE t.id=?", id).Scan)
