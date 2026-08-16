@@ -8,6 +8,7 @@ import (
 	"foodbatch/internal/model"
 	_ "github.com/go-sql-driver/mysql" // mysql driver (production)
 	_ "modernc.org/sqlite"
+	"strconv"
 	"strings"
 )
 
@@ -68,7 +69,42 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("migrate: %w", err)
 		}
 	}
+	// CREATE TABLE IF NOT EXISTS is a no-op on tables that already exist, so it
+	// cannot add columns introduced by later schema versions to a legacy
+	// database. Patch such columns in idempotently so that databases migrated
+	// before the columns existed keep working.
+	if err := s.ensureColumn(ctx, "locations", "enabled",
+		"TINYINT(1) NOT NULL DEFAULT 1", "INTEGER NOT NULL DEFAULT 1"); err != nil {
+		return fmt.Errorf("migrate locations.enabled: %w", err)
+	}
+	if err := s.ensureColumn(ctx, "locations", "quarantine",
+		"TINYINT(1) NOT NULL DEFAULT 0", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate locations.quarantine: %w", err)
+	}
 	return nil
+}
+
+// ensureColumn adds column to table when it is missing. The duplicate-column
+// error raised when the column already exists is ignored, making the migration
+// idempotent across both fresh and legacy databases for both drivers.
+func (s *Store) ensureColumn(ctx context.Context, table, column, mysqlType, sqliteType string) error {
+	colType := mysqlType
+	if s.driver == "sqlite" {
+		colType = sqliteType
+	}
+	_, err := s.db.ExecContext(ctx, "ALTER TABLE "+table+" ADD COLUMN "+column+" "+colType)
+	if err == nil || isDuplicateColumnErr(err) {
+		return nil
+	}
+	return err
+}
+
+func isDuplicateColumnErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "duplicate column")
 }
 func splitSQL(s string) []string {
 	var out []string
@@ -600,6 +636,33 @@ func (s *Store) CreateTransfer(ctx context.Context, t *model.Transfer) error {
 	res, err := s.q.ExecContext(ctx, "INSERT INTO transfers (transfer_no, batch_id, product_id, from_location_id, to_location_id, quantity, reason, operator, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
 		t.TransferNo, t.BatchID, t.ProductID, t.FromLocationID, t.ToLocationID, t.Quantity, t.Reason, t.Operator, t.Status, t.CreatedAt, t.UpdatedAt)
 	return setID(res, err, &t.ID)
+}
+
+// MaxTransferNoSeq returns the highest sequence number used among transfer
+// numbers of the form TR-<date>-<seq> for the given date, or 0 when none exist.
+// Deriving the next sequence from persisted state lets transfer-number
+// generation survive process restarts (an in-process counter would reset).
+func (s *Store) MaxTransferNoSeq(ctx context.Context, date string) (int64, error) {
+	const prefix = "TR-"
+	full := prefix + date + "-"
+	var no sql.NullString
+	err := s.q.QueryRowContext(ctx,
+		"SELECT transfer_no FROM transfers WHERE transfer_no LIKE ? ORDER BY LENGTH(transfer_no) DESC, transfer_no DESC LIMIT 1",
+		full+"%").Scan(&no)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if !no.Valid {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(strings.TrimPrefix(no.String, full), 10, 64)
+	if err != nil {
+		return 0, nil
+	}
+	return n, nil
 }
 func (s *Store) GetTransfer(ctx context.Context, id int64) (*model.TransferDetail, error) {
 	return scanTransferDetail(s.q.QueryRowContext(ctx, "SELECT "+transferDetailCols+" FROM "+transferFrom+" WHERE t.id=?", id).Scan)

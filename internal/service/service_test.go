@@ -393,6 +393,42 @@ func TestAuditLogOnUpdate(t *testing.T) {
 		t.Fatalf("expected 2 audit rows (name,spec), got %d %+v", len(logs), logs)
 	}
 }
+
+// TestTransferNoUniqueAcrossRestart simulates a process restart: the service
+// gets a fresh in-memory sequence counter while the transfers table keeps the
+// rows written in the previous run. Creating a new transfer must not collide
+// with the persisted transfer_no (which has a UNIQUE constraint).
+func TestTransferNoUniqueAcrossRestart(t *testing.T) {
+	svc1, st := newTestService(t)
+	ctx := context.Background()
+	_, supID, fromID, prodID := seed(t, svc1)
+	to, err := svc1.CreateLocation(ctx, model.CreateLocationInput{Code: "R-01", Name: "R区"}, "tester")
+	mustNoErr(t, "create target location", err)
+	// Seed the source batch directly via the store: Inbound would emit an IN-
+	// flow and advance the in-process sequence, masking the collision. The
+	// first newRefNo("TR") in this run must therefore yield TR-...-1.
+	now := svc1.nowDT()
+	source := &model.Batch{ProductID: prodID, BatchNo: "RESTART", LocationID: fromID, SupplierID: &supID,
+		Quantity: 10, ProductionDate: "2026-08-01", ExpiryDate: "2026-09-01", CreatedAt: now, UpdatedAt: now}
+	mustNoErr(t, "seed source batch", st.CreateBatch(ctx, source))
+	tr1, err := svc1.CreateTransfer(ctx, model.CreateTransferInput{BatchID: source.ID, ToLocationID: to.ID, Quantity: 1, Reason: "整理", Operator: "alice"})
+	mustNoErr(t, "create transfer in first run", err)
+	if tr1.TransferNo != "TR-2026-08-16-1" {
+		t.Fatalf("first run transfer no = %q, want TR-2026-08-16-1", tr1.TransferNo)
+	}
+
+	// Fresh Service on the same store: simulates a restart (counter reset to 0).
+	svc2 := New(st).WithClock(fixedNow)
+	tr2, err := svc2.CreateTransfer(ctx, model.CreateTransferInput{BatchID: source.ID, ToLocationID: to.ID, Quantity: 1, Reason: "整理", Operator: "alice"})
+	mustNoErr(t, "create transfer after restart", err)
+	if tr1.TransferNo == tr2.TransferNo {
+		t.Fatalf("transfer number collided after restart: %q", tr1.TransferNo)
+	}
+	if tr2.TransferNo != "TR-2026-08-16-2" {
+		t.Fatalf("expected TR-2026-08-16-2 after restart, got %q", tr2.TransferNo)
+	}
+}
+
 func TestHealthAndMigration(t *testing.T) {
 	svc, st := newTestService(t)
 	if err := svc.PingDB(context.Background()); err != nil {

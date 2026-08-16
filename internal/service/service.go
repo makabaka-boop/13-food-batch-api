@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"foodbatch/internal/model"
 	"foodbatch/internal/store"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -15,6 +16,11 @@ type Service struct {
 	now    func() time.Time
 	refSeq atomic.Int64
 }
+
+// transferNoAttempts bounds the retry loop that resolves transfer_no UNIQUE
+// collisions, which can only happen when concurrent requests compute the same
+// next sequence for the same day.
+const transferNoAttempts = 8
 
 func New(s *store.Store) *Service { return &Service{store: s, now: time.Now} }
 func (s *Service) WithClock(now func() time.Time) *Service {
@@ -631,16 +637,36 @@ func (s *Service) CreateTransfer(ctx context.Context, in model.CreateTransferInp
 		return nil, err
 	}
 	now := s.nowDT()
-	t := &model.Transfer{TransferNo: s.newRefNo("TR"), BatchID: b.ID, ProductID: b.ProductID,
+	t := &model.Transfer{BatchID: b.ID, ProductID: b.ProductID,
 		FromLocationID: b.LocationID, ToLocationID: to.ID, Quantity: in.Quantity, Reason: in.Reason,
 		Operator: in.Operator, Status: model.TransferPending, CreatedAt: now, UpdatedAt: now}
-	err = s.store.InTx(ctx, func(tx *store.Store) error {
-		if err := tx.CreateTransfer(ctx, t); err != nil {
-			return err
+	// Derive the transfer number from the highest persisted sequence for today
+	// instead of an in-process counter, so a same-day restart no longer reissues
+	// an existing number. A bounded retry covers the rare concurrent race where
+	// two transactions compute the same next sequence.
+	date := s.todayStr()
+	var lastErr error
+	for attempt := 0; attempt < transferNoAttempts; attempt++ {
+		err = s.store.InTx(ctx, func(tx *store.Store) error {
+			seq, err := tx.MaxTransferNoSeq(ctx, date)
+			if err != nil {
+				return err
+			}
+			t.TransferNo = fmt.Sprintf("TR-%s-%d", date, seq+1)
+			if err := tx.CreateTransfer(ctx, t); err != nil {
+				return err
+			}
+			return s.createAudit(tx, ctx, "transfer", t.ID, string(model.AuditCreate), "status", "", string(t.Status), in.Operator)
+		})
+		if err == nil {
+			return t, nil
 		}
-		return s.createAudit(tx, ctx, "transfer", t.ID, string(model.AuditCreate), "status", "", string(t.Status), in.Operator)
-	})
-	return t, err
+		lastErr = err
+		if !isUniqueViolation(err) {
+			return nil, err
+		}
+	}
+	return nil, lastErr
 }
 
 func (s *Service) GetTransfer(ctx context.Context, id int64) (*model.TransferDetail, error) {
@@ -857,6 +883,16 @@ func isNotFound(err error) bool {
 		be = b
 	}
 	return be != nil && be.Code == model.CodeNotFound
+}
+
+// isUniqueViolation reports whether err is a UNIQUE-constraint violation,
+// matching the error text produced by both the MySQL and SQLite drivers.
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint") || strings.Contains(msg, "duplicate entry")
 }
 func translateNotFound(err error, entity string, id int64) error {
 	if err == sql.ErrNoRows {
