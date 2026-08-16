@@ -8,6 +8,7 @@ import (
 	"foodbatch/internal/model"
 	_ "github.com/go-sql-driver/mysql" // mysql driver (production)
 	_ "modernc.org/sqlite"
+	"strconv"
 	"strings"
 )
 
@@ -578,6 +579,36 @@ func (s *Store) CreateSupplierReturn(ctx context.Context, r *model.SupplierRetur
 func (s *Store) SupplierReturnExternalNoExists(ctx context.Context, externalNo string, excludeID int64) (bool, error) {
 	return existsCount(s.q.QueryRowContext(ctx, "SELECT COUNT(*) FROM supplier_returns WHERE external_return_no=? AND id<>?", externalNo, excludeID).Scan)
 }
+
+// MaxSupplierReturnSuffixForDay returns the largest numeric suffix among
+// supplier return numbers of the form "SRET-<day>-<n>" already stored for the
+// given day. Returns 0 when none exist. Reading this inside the caller's
+// transaction lets the service keep its in-process SRET counter ahead of every
+// persisted number, so a same-day restart (counter reset to zero) cannot produce
+// a return number that collides with an existing one.
+func (s *Store) MaxSupplierReturnSuffixForDay(ctx context.Context, day string) (int64, error) {
+	prefix := "SRET-" + day + "-"
+	rows, err := s.q.QueryContext(ctx, "SELECT return_no FROM supplier_returns WHERE return_no LIKE ?", prefix+"%")
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var max int64
+	for rows.Next() {
+		var rn string
+		if err := rows.Scan(&rn); err != nil {
+			return 0, err
+		}
+		suffix := strings.TrimPrefix(rn, prefix)
+		if suffix == "" || suffix == rn {
+			continue
+		}
+		if n, err := strconv.ParseInt(suffix, 10, 64); err == nil && n > max {
+			max = n
+		}
+	}
+	return max, rows.Err()
+}
 func (s *Store) GetSupplierReturn(ctx context.Context, id int64) (*model.SupplierReturnDetail, error) {
 	cols := "r." + strings.ReplaceAll(supplierReturnCols, ", ", ", r.")
 	q := "SELECT " + cols + ", su.name, b.batch_no, b.product_id, p.code, p.name FROM supplier_returns r " +
@@ -627,7 +658,7 @@ func (s *Store) ListSupplierReturns(ctx context.Context, f model.SupplierReturnF
 	}
 	if f.DateTo != "" {
 		where += " AND r.created_at<=?"
-		args = append(args, f.DateTo)
+		args = append(args, dateOnlyUpperBound(f.DateTo))
 	}
 	from := "supplier_returns r JOIN suppliers su ON su.id=r.supplier_id JOIN batches b ON b.id=r.batch_id JOIN products p ON p.id=b.product_id"
 	var total int64
@@ -661,7 +692,7 @@ func (s *Store) SupplierReturnRanking(ctx context.Context, from, to string, limi
 	}
 	if to != "" {
 		q += " AND r.confirmed_at<=?"
-		args = append(args, to)
+		args = append(args, dateOnlyUpperBound(to))
 	}
 	q += " WHERE su.deleted_at IS NULL GROUP BY su.id, su.name ORDER BY SUM(r.quantity) DESC, su.id ASC"
 	if limit > 0 {
@@ -781,6 +812,18 @@ func nullableInt64(p *int64) any {
 		return nil
 	}
 	return *p
+}
+
+// dateOnlyUpperBound expands a date-only (YYYY-MM-DD) upper-bound value to the
+// last second of that day, so a <= comparison against a full-timestamp column
+// (e.g. created_at "2026-08-31 12:00:00") includes records made during the
+// daytime of the final day rather than only its midnight. Values already
+// carrying a time component are returned unchanged.
+func dateOnlyUpperBound(v string) string {
+	if len(v) == 10 && v[4] == '-' && v[7] == '-' {
+		return v + " 23:59:59"
+	}
+	return v
 }
 func normalizePage(pq model.PageQuery) model.PageQuery {
 	if pq.Page < 1 {

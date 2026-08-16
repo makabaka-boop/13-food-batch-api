@@ -11,9 +11,10 @@ import (
 )
 
 type Service struct {
-	store  *store.Store
-	now    func() time.Time
-	refSeq atomic.Int64
+	store    *store.Store
+	now      func() time.Time
+	refSeq   atomic.Int64
+	sretSeq  atomic.Int64
 }
 
 func New(s *store.Store) *Service { return &Service{store: s, now: time.Now} }
@@ -25,6 +26,32 @@ func (s *Service) todayPlus7() string { return s.now().Add(7 * 24 * time.Hour).F
 func (s *Service) nowDT() string      { return s.now().Format("2006-01-02 15:04:05") }
 func (s *Service) newRefNo(prefix string) string {
 	return fmt.Sprintf("%s-%s-%d", prefix, s.todayStr(), s.refSeq.Add(1))
+}
+
+// nextSRETNo generates a supplier-return number that never collides with one
+// already persisted for today, even after a same-day service restart (when the
+// in-process counter resets to zero). It is intentionally separate from refSeq
+// so the unrelated IN/OUT/ADJ/SPOIL flow numbering is left untouched. The
+// persisted max suffix for today is read inside the caller's transaction; the
+// in-process sretSeq is then bumped past it before handing out a fresh value via
+// Add(1), preserving the same per-process uniqueness and monotonicity semantics
+// as the existing atomic counter.
+func (s *Service) nextSRETNo(ctx context.Context, st *store.Store) (string, error) {
+	day := s.todayStr()
+	maxExisting, err := st.MaxSupplierReturnSuffixForDay(ctx, day)
+	if err != nil {
+		return "", err
+	}
+	for {
+		cur := s.sretSeq.Load()
+		if cur >= maxExisting {
+			break
+		}
+		if s.sretSeq.CompareAndSwap(cur, maxExisting) {
+			break
+		}
+	}
+	return fmt.Sprintf("SRET-%s-%d", day, s.sretSeq.Add(1)), nil
 }
 func (s *Service) CreateCategory(ctx context.Context, in model.CreateCategoryInput, _ string) (*model.Category, error) {
 	if in.Name = model.Normalize(in.Name); in.Name == "" {
@@ -600,7 +627,6 @@ func (s *Service) CreateSupplierReturn(ctx context.Context, in model.CreateSuppl
 		in.Operator = model.Normalize(actor)
 	}
 	r := &model.SupplierReturn{
-		ReturnNo:         s.newRefNo("SRET"),
 		ExternalReturnNo: model.Normalize(in.ExternalReturnNo),
 		SupplierID:       in.SupplierID,
 		BatchID:          in.BatchID,
@@ -623,6 +649,11 @@ func (s *Service) CreateSupplierReturn(ctx context.Context, in model.CreateSuppl
 		if exists {
 			return model.ErrConflict("外部退货单号已存在")
 		}
+		returnNo, err := s.nextSRETNo(ctx, tx)
+		if err != nil {
+			return err
+		}
+		r.ReturnNo = returnNo
 		if err := tx.CreateSupplierReturn(ctx, r); err != nil {
 			return err
 		}
