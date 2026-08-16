@@ -83,3 +83,23 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at  DATETIME     NOT NULL,
   INDEX idx_audit_entity (entity_type, entity_id)
 );
+CREATE TABLE IF NOT EXISTS supplier_returns (
+  id                 BIGINT AUTO_INCREMENT PRIMARY KEY,
+  return_no          VARCHAR(50)  NOT NULL UNIQUE,
+  external_return_no VARCHAR(100) NOT NULL UNIQUE,
+  supplier_id        BIGINT       NOT NULL,
+  batch_id           BIGINT       NOT NULL,
+  quantity           INT          NOT NULL,
+  reason             VARCHAR(500) NOT NULL,
+  expired_note       VARCHAR(500) NOT NULL DEFAULT '',
+  operator           VARCHAR(100) NOT NULL,
+  status             VARCHAR(20)  NOT NULL,
+  created_at         DATETIME     NOT NULL,
+  updated_at         DATETIME     NOT NULL,
+  confirmed_at       DATETIME     NULL,
+  cancelled_at       DATETIME     NULL,
+  INDEX idx_supplier_returns_supplier (supplier_id),
+  INDEX idx_supplier_returns_batch (batch_id),
+  INDEX idx_supplier_returns_status (status),
+  INDEX idx_supplier_returns_created (created_at)
+);

@@ -1,17 +1,21 @@
 package service
+
 import (
 	"context"
+	"database/sql"
 	"fmt"
-	"sync/atomic"
-	"time"
 	"foodbatch/internal/model"
 	"foodbatch/internal/store"
+	"sync/atomic"
+	"time"
 )
+
 type Service struct {
 	store  *store.Store
 	now    func() time.Time
 	refSeq atomic.Int64
 }
+
 func New(s *store.Store) *Service { return &Service{store: s, now: time.Now} }
 func (s *Service) WithClock(now func() time.Time) *Service {
 	return &Service{store: s.store, now: now}
@@ -591,6 +595,249 @@ func (s *Service) Spoilage(ctx context.Context, in model.SpoilageInput) (*model.
 	})
 	return flow, err
 }
+func (s *Service) CreateSupplierReturn(ctx context.Context, in model.CreateSupplierReturnInput, actor string) (*model.SupplierReturnDetail, error) {
+	if in.Operator = model.Normalize(in.Operator); in.Operator == "" {
+		in.Operator = model.Normalize(actor)
+	}
+	r := &model.SupplierReturn{
+		ReturnNo:         s.newRefNo("SRET"),
+		ExternalReturnNo: model.Normalize(in.ExternalReturnNo),
+		SupplierID:       in.SupplierID,
+		BatchID:          in.BatchID,
+		Quantity:         in.Quantity,
+		Reason:           model.Normalize(in.Reason),
+		ExpiredNote:      model.Normalize(in.ExpiredNote),
+		Operator:         in.Operator,
+		Status:           model.SupplierReturnPending,
+		CreatedAt:        s.nowDT(),
+		UpdatedAt:        s.nowDT(),
+	}
+	err := s.store.InTx(ctx, func(tx *store.Store) error {
+		if err := s.validateSupplierReturn(tx, ctx, r); err != nil {
+			return err
+		}
+		exists, err := tx.SupplierReturnExternalNoExists(ctx, r.ExternalReturnNo, 0)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return model.ErrConflict("外部退货单号已存在")
+		}
+		if err := tx.CreateSupplierReturn(ctx, r); err != nil {
+			return err
+		}
+		return s.supplierReturnAudit(tx, ctx, r.ID, model.AuditCreate, "status", "", string(r.Status), r.Operator)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.GetSupplierReturn(ctx, r.ID)
+}
+func (s *Service) GetSupplierReturn(ctx context.Context, id int64) (*model.SupplierReturnDetail, error) {
+	r, err := s.store.GetSupplierReturn(ctx, id)
+	if err == sql.ErrNoRows {
+		return nil, model.ErrNotFound("supplier_return", id)
+	}
+	return r, err
+}
+func (s *Service) ListSupplierReturns(ctx context.Context, f model.SupplierReturnFilter) ([]*model.SupplierReturnDetail, int64, error) {
+	return s.store.ListSupplierReturns(ctx, f)
+}
+func (s *Service) UpdateSupplierReturn(ctx context.Context, id int64, in model.UpdateSupplierReturnInput, actor string) (*model.SupplierReturnDetail, error) {
+	err := s.store.InTx(ctx, func(tx *store.Store) error {
+		old, err := tx.GetSupplierReturnForUpdate(ctx, id)
+		if err == sql.ErrNoRows {
+			return model.ErrNotFound("supplier_return", id)
+		}
+		if err != nil {
+			return err
+		}
+		if old.Status != model.SupplierReturnPending {
+			return model.NewBizError(model.CodeReturnLocked, "已确认或取消退货单不得修改", nil)
+		}
+		next := *old
+		if in.ExternalReturnNo != nil {
+			next.ExternalReturnNo = model.Normalize(*in.ExternalReturnNo)
+		}
+		if in.SupplierID != nil {
+			next.SupplierID = *in.SupplierID
+		}
+		if in.BatchID != nil {
+			next.BatchID = *in.BatchID
+		}
+		if in.Quantity != nil {
+			next.Quantity = *in.Quantity
+		}
+		if in.Reason != nil {
+			next.Reason = model.Normalize(*in.Reason)
+		}
+		if in.ExpiredNote != nil {
+			next.ExpiredNote = model.Normalize(*in.ExpiredNote)
+		}
+		if in.Operator != nil {
+			next.Operator = model.Normalize(*in.Operator)
+		}
+		next.UpdatedAt = s.nowDT()
+		if err := s.validateSupplierReturn(tx, ctx, &next); err != nil {
+			return err
+		}
+		exists, err := tx.SupplierReturnExternalNoExists(ctx, next.ExternalReturnNo, id)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return model.ErrConflict("外部退货单号已存在")
+		}
+		if err := tx.UpdateSupplierReturn(ctx, &next); err != nil {
+			return err
+		}
+		auditOperator := model.Normalize(actor)
+		if auditOperator == "" {
+			auditOperator = next.Operator
+		}
+		return s.auditOn(tx, ctx, "supplier_return", id, auditOperator, []fieldDiff{
+			{"external_return_no", old.ExternalReturnNo, next.ExternalReturnNo},
+			{"supplier_id", itoa(old.SupplierID), itoa(next.SupplierID)},
+			{"batch_id", itoa(old.BatchID), itoa(next.BatchID)},
+			{"quantity", fmt.Sprint(old.Quantity), fmt.Sprint(next.Quantity)},
+			{"reason", old.Reason, next.Reason},
+			{"expired_note", old.ExpiredNote, next.ExpiredNote},
+			{"operator", old.Operator, next.Operator},
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.GetSupplierReturn(ctx, id)
+}
+func (s *Service) ConfirmSupplierReturn(ctx context.Context, id int64, actor string) (*model.SupplierReturnDetail, error) {
+	err := s.store.InTx(ctx, func(tx *store.Store) error {
+		r, err := tx.GetSupplierReturnForUpdate(ctx, id)
+		if err == sql.ErrNoRows {
+			return model.ErrNotFound("supplier_return", id)
+		}
+		if err != nil {
+			return err
+		}
+		if r.Status != model.SupplierReturnPending {
+			return model.NewBizError(model.CodeReturnLocked, "退货单已确认或取消", nil)
+		}
+		batch, err := tx.GetBatchForUpdate(ctx, r.BatchID)
+		if err == sql.ErrNoRows {
+			return model.ErrNotFound("batch", r.BatchID)
+		}
+		if err != nil {
+			return err
+		}
+		if batch.SupplierID == nil || *batch.SupplierID != r.SupplierID {
+			return model.ErrConflict("退货供应商与批次来源供应商不一致")
+		}
+		if batch.ExpiryDate < s.todayStr() && r.ExpiredNote == "" {
+			return model.ErrInvalid("过期批次退货必须填写说明", nil)
+		}
+		if r.Quantity > batch.Quantity {
+			return model.NewBizError(model.CodeInsufficientStock, "退货数量超过批次剩余库存", map[string]any{"requested": r.Quantity, "available": batch.Quantity})
+		}
+		now := s.nowDT()
+		balance := batch.Quantity - r.Quantity
+		if err := tx.SetBatchQuantity(ctx, batch.ID, balance, now); err != nil {
+			return err
+		}
+		flowOperator := model.Normalize(actor)
+		if flowOperator == "" {
+			flowOperator = r.Operator
+		}
+		if err := tx.CreateFlow(ctx, &model.Flow{BatchID: batch.ID, ProductID: batch.ProductID, FlowType: model.FlowSupplierReturn,
+			Quantity: r.Quantity, BalanceAfter: balance, Reason: r.Reason, Operator: flowOperator, RefNo: r.ReturnNo, CreatedAt: now}); err != nil {
+			return err
+		}
+		if err := tx.UpdateSupplierReturnStatus(ctx, id, model.SupplierReturnConfirmed, now); err != nil {
+			return err
+		}
+		return s.supplierReturnAudit(tx, ctx, id, model.AuditConfirm, "status", string(model.SupplierReturnPending), string(model.SupplierReturnConfirmed), flowOperator)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.GetSupplierReturn(ctx, id)
+}
+func (s *Service) CancelSupplierReturn(ctx context.Context, id int64, actor string) (*model.SupplierReturnDetail, error) {
+	err := s.store.InTx(ctx, func(tx *store.Store) error {
+		r, err := tx.GetSupplierReturnForUpdate(ctx, id)
+		if err == sql.ErrNoRows {
+			return model.ErrNotFound("supplier_return", id)
+		}
+		if err != nil {
+			return err
+		}
+		if r.Status != model.SupplierReturnPending {
+			return model.NewBizError(model.CodeReturnLocked, "已确认或取消退货单不得取消", nil)
+		}
+		now := s.nowDT()
+		if err := tx.UpdateSupplierReturnStatus(ctx, id, model.SupplierReturnCancelled, now); err != nil {
+			return err
+		}
+		auditOperator := model.Normalize(actor)
+		if auditOperator == "" {
+			auditOperator = r.Operator
+		}
+		return s.supplierReturnAudit(tx, ctx, id, model.AuditCancel, "status", string(model.SupplierReturnPending), string(model.SupplierReturnCancelled), auditOperator)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.GetSupplierReturn(ctx, id)
+}
+func (s *Service) SupplierReturnRanking(ctx context.Context, from, to string, limit int) ([]*model.SupplierReturnRank, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	return s.store.SupplierReturnRanking(ctx, from, to, limit)
+}
+func (s *Service) validateSupplierReturn(st *store.Store, ctx context.Context, r *model.SupplierReturn) error {
+	if r.ExternalReturnNo == "" {
+		return model.ErrInvalid("外部退货单号不能为空", nil)
+	}
+	if r.SupplierID <= 0 || r.BatchID <= 0 {
+		return model.ErrInvalid("供应商和批次不能为空", nil)
+	}
+	if r.Quantity <= 0 {
+		return model.ErrInvalid("退货数量必须为正", nil)
+	}
+	if r.Reason == "" {
+		return model.ErrInvalid("退货原因不能为空", nil)
+	}
+	if r.Operator == "" {
+		return model.ErrInvalid("经办人不能为空", nil)
+	}
+	if _, err := st.GetSupplier(ctx, r.SupplierID); err != nil {
+		if err == sql.ErrNoRows {
+			return model.ErrNotFound("supplier", r.SupplierID)
+		}
+		return err
+	}
+	batch, err := st.GetBatch(ctx, r.BatchID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return model.ErrNotFound("batch", r.BatchID)
+		}
+		return err
+	}
+	if batch.SupplierID == nil || *batch.SupplierID != r.SupplierID {
+		return model.ErrConflict("退货供应商与批次来源供应商不一致")
+	}
+	if r.Quantity > batch.Quantity {
+		return model.NewBizError(model.CodeInsufficientStock, "退货数量超过批次剩余库存", map[string]any{"requested": r.Quantity, "available": batch.Quantity})
+	}
+	if batch.ExpiryDate < s.todayStr() && r.ExpiredNote == "" {
+		return model.ErrInvalid("过期批次退货必须填写说明", nil)
+	}
+	return nil
+}
+func (s *Service) supplierReturnAudit(st *store.Store, ctx context.Context, entityID int64, action model.AuditAction, field, oldValue, newValue, operator string) error {
+	return st.CreateAudit(ctx, &model.AuditLog{EntityType: "supplier_return", EntityID: entityID, Action: string(action),
+		Field: field, OldValue: oldValue, NewValue: newValue, Operator: operator, CreatedAt: s.nowDT()})
+}
 func (s *Service) ExpiringSoon(ctx context.Context, days int) ([]*model.BatchDetail, error) {
 	if days <= 0 {
 		days = 7
@@ -616,7 +863,9 @@ func (s *Service) ListAudit(ctx context.Context, entityType string, entityID int
 	return s.store.ListAudit(ctx, entityType, entityID)
 }
 func (s *Service) PingDB(ctx context.Context) error { return s.store.Ping(ctx) }
+
 type fieldDiff struct{ Field, Old, New string }
+
 func (s *Service) auditOn(st *store.Store, ctx context.Context, entityType string, entityID int64, operator string, diffs []fieldDiff) error {
 	for _, d := range diffs {
 		if d.Old == d.New {

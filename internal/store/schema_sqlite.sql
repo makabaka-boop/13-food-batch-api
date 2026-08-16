@@ -78,3 +78,23 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   operator    TEXT NOT NULL DEFAULT '',
   created_at  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS supplier_returns (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  return_no          TEXT NOT NULL UNIQUE,
+  external_return_no TEXT NOT NULL UNIQUE,
+  supplier_id        INTEGER NOT NULL,
+  batch_id           INTEGER NOT NULL,
+  quantity           INTEGER NOT NULL,
+  reason             TEXT NOT NULL,
+  expired_note       TEXT NOT NULL DEFAULT '',
+  operator           TEXT NOT NULL,
+  status             TEXT NOT NULL,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL,
+  confirmed_at       TEXT,
+  cancelled_at       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_supplier_returns_supplier ON supplier_returns(supplier_id);
+CREATE INDEX IF NOT EXISTS idx_supplier_returns_batch ON supplier_returns(batch_id);
+CREATE INDEX IF NOT EXISTS idx_supplier_returns_status ON supplier_returns(status);
+CREATE INDEX IF NOT EXISTS idx_supplier_returns_created ON supplier_returns(created_at);

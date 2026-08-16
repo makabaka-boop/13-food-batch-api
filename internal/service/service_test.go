@@ -1,18 +1,21 @@
 package service
+
 import (
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
-	"sync/atomic"
-	"testing"
-	"time"
 	"foodbatch/internal/model"
 	"foodbatch/internal/store"
 	_ "modernc.org/sqlite" // pure-Go sqlite driver for in-memory tests
+	"sync/atomic"
+	"testing"
+	"time"
 )
+
 var fixedNow = func() time.Time { return time.Date(2026, 8, 16, 12, 0, 0, 0, time.UTC) }
 var testDBSeq atomic.Int64
+
 func newTestService(t *testing.T) (*Service, *store.Store) {
 	t.Helper()
 	n := testDBSeq.Add(1)
@@ -248,7 +251,7 @@ func TestBatchListFilterAndStatus(t *testing.T) {
 	svc, _ := newTestService(t)
 	ctx := context.Background()
 	_, supID, locID, prodID := seed(t, svc)
-	inbound(t, svc, prodID, locID, supID, "EXP", "2026-07-01", "2026-08-10", 5) // expired
+	inbound(t, svc, prodID, locID, supID, "EXP", "2026-07-01", "2026-08-10", 5)  // expired
 	inbound(t, svc, prodID, locID, supID, "SOON", "2026-08-01", "2026-08-20", 5) // expiring
 	bSoon := inbound(t, svc, prodID, locID, supID, "ZERO", "2026-08-01", "2026-08-20", 3)
 	_, _ = svc.Spoilage(ctx, model.SpoilageInput{BatchID: bSoon.ID, Quantity: 3, Reason: "x", Operator: "o"})
@@ -280,6 +283,113 @@ func TestAuditLogOnUpdate(t *testing.T) {
 		t.Fatalf("expected 2 audit rows (name,spec), got %d %+v", len(logs), logs)
 	}
 }
+func TestSupplierReturnLifecycle(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	_, supID, locID, prodID := seed(t, svc)
+	batch := inbound(t, svc, prodID, locID, supID, "RET-1", "2026-08-01", "2026-09-01", 10)
+	r, err := svc.CreateSupplierReturn(ctx, model.CreateSupplierReturnInput{
+		ExternalReturnNo: "EXT-RET-001", SupplierID: supID, BatchID: batch.ID, Quantity: 3,
+		Reason: "采购数量错误", Operator: "buyer01",
+	}, "")
+	mustNoErr(t, "create supplier return", err)
+	if r.Status != model.SupplierReturnPending || r.BatchNo != batch.BatchNo {
+		t.Fatalf("created return mismatch: %+v", r)
+	}
+	r, err = svc.UpdateSupplierReturn(ctx, r.ID, model.UpdateSupplierReturnInput{Quantity: intPtr(4), Reason: ptr("质量问题")}, "manager01")
+	mustNoErr(t, "update supplier return", err)
+	if r.Quantity != 4 || r.Reason != "质量问题" {
+		t.Fatalf("updated return mismatch: %+v", r)
+	}
+	r, err = svc.ConfirmSupplierReturn(ctx, r.ID, "manager01")
+	mustNoErr(t, "confirm supplier return", err)
+	if r.Status != model.SupplierReturnConfirmed || r.ConfirmedAt == nil {
+		t.Fatalf("confirmed return mismatch: %+v", r)
+	}
+	if got, _ := svc.GetBatch(ctx, batch.ID); got.Quantity != 6 {
+		t.Fatalf("batch quantity after return=%d, want 6", got.Quantity)
+	}
+	flows, total, err := svc.ListFlows(ctx, model.FlowFilter{RefNo: r.ReturnNo})
+	mustNoErr(t, "list return flow", err)
+	if total != 1 || flows[0].FlowType != model.FlowSupplierReturn || flows[0].Quantity != 4 || flows[0].BalanceAfter != 6 {
+		t.Fatalf("return flow mismatch: %+v", flows)
+	}
+	rank, err := svc.SupplierReturnRanking(ctx, "2026-08-01", "2026-09-01", 10)
+	mustNoErr(t, "supplier return ranking", err)
+	if len(rank) != 1 || rank[0].SupplierID != supID || rank[0].ReturnQuantity != 4 || rank[0].ReturnCount != 1 {
+		t.Fatalf("return ranking mismatch: %+v", rank)
+	}
+	_, err = svc.UpdateSupplierReturn(ctx, r.ID, model.UpdateSupplierReturnInput{Quantity: intPtr(2)}, "manager01")
+	mustErrCode(t, "update confirmed return", err, model.CodeReturnLocked)
+	_, err = svc.CancelSupplierReturn(ctx, r.ID, "manager01")
+	mustErrCode(t, "cancel confirmed return", err, model.CodeReturnLocked)
+	audits, err := svc.ListAudit(ctx, "supplier_return", r.ID)
+	mustNoErr(t, "return audits", err)
+	if len(audits) < 3 || audits[0].Action != string(model.AuditCreate) || audits[len(audits)-1].Action != string(model.AuditConfirm) {
+		t.Fatalf("return audit mismatch: %+v", audits)
+	}
+}
+func TestSupplierReturnValidationAndCancellation(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	_, supID, locID, prodID := seed(t, svc)
+	batch := inbound(t, svc, prodID, locID, supID, "RET-EXP", "2026-07-01", "2026-08-10", 5)
+	other, err := svc.CreateSupplier(ctx, model.CreateSupplierInput{Name: "供货商B"}, "tester")
+	mustNoErr(t, "create other supplier", err)
+	base := model.CreateSupplierReturnInput{ExternalReturnNo: "EXT-RET-EXP", SupplierID: supID, BatchID: batch.ID, Quantity: 2, Reason: "过期退回", Operator: "buyer01"}
+	_, err = svc.CreateSupplierReturn(ctx, base, "")
+	mustErrCode(t, "expired return missing note", err, model.CodeInvalid)
+	base.SupplierID = other.ID
+	base.ExpiredNote = "供应商同意接收"
+	_, err = svc.CreateSupplierReturn(ctx, base, "")
+	mustErrCode(t, "supplier mismatch", err, model.CodeConflict)
+	base.SupplierID = supID
+	base.Quantity = 6
+	_, err = svc.CreateSupplierReturn(ctx, base, "")
+	mustErrCode(t, "return over stock", err, model.CodeInsufficientStock)
+	base.Quantity = 2
+	r, err := svc.CreateSupplierReturn(ctx, base, "")
+	mustNoErr(t, "create expired return", err)
+	_, err = svc.CreateSupplierReturn(ctx, base, "")
+	mustErrCode(t, "duplicate external return no", err, model.CodeConflict)
+	r, err = svc.CancelSupplierReturn(ctx, r.ID, "manager01")
+	mustNoErr(t, "cancel supplier return", err)
+	if r.Status != model.SupplierReturnCancelled || r.CancelledAt == nil {
+		t.Fatalf("cancelled return mismatch: %+v", r)
+	}
+	items, total, err := svc.ListSupplierReturns(ctx, model.SupplierReturnFilter{SupplierID: &supID, Status: model.SupplierReturnCancelled})
+	mustNoErr(t, "list cancelled returns", err)
+	if total != 1 || len(items) != 1 || items[0].ID != r.ID {
+		t.Fatalf("supplier return filter mismatch: total=%d items=%+v", total, items)
+	}
+}
+func TestSupplierReturnConfirmInsufficientRollback(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	_, supID, locID, prodID := seed(t, svc)
+	batch := inbound(t, svc, prodID, locID, supID, "RET-ROLLBACK", "2026-08-01", "2026-09-01", 8)
+	r, err := svc.CreateSupplierReturn(ctx, model.CreateSupplierReturnInput{
+		ExternalReturnNo: "EXT-RET-ROLLBACK", SupplierID: supID, BatchID: batch.ID, Quantity: 8, Reason: "采购错误", Operator: "buyer01",
+	}, "")
+	mustNoErr(t, "create rollback return", err)
+	_, err = svc.Adjust(ctx, model.AdjustInput{BatchID: batch.ID, Delta: -3, Reason: "其他出库修正", Operator: "warehouse01"})
+	mustNoErr(t, "reduce current stock", err)
+	_, err = svc.ConfirmSupplierReturn(ctx, r.ID, "manager01")
+	mustErrCode(t, "confirm insufficient return", err, model.CodeInsufficientStock)
+	if got, _ := svc.GetBatch(ctx, batch.ID); got.Quantity != 5 {
+		t.Fatalf("failed confirm changed stock: %d", got.Quantity)
+	}
+	got, err := svc.GetSupplierReturn(ctx, r.ID)
+	mustNoErr(t, "get failed return", err)
+	if got.Status != model.SupplierReturnPending {
+		t.Fatalf("failed confirm changed status: %s", got.Status)
+	}
+	_, total, err := svc.ListFlows(ctx, model.FlowFilter{RefNo: r.ReturnNo})
+	mustNoErr(t, "list rolled back flows", err)
+	if total != 0 {
+		t.Fatalf("failed confirm left %d return flows", total)
+	}
+}
 func TestHealthAndMigration(t *testing.T) {
 	svc, st := newTestService(t)
 	if err := svc.PingDB(context.Background()); err != nil {
@@ -290,3 +400,4 @@ func TestHealthAndMigration(t *testing.T) {
 	}
 }
 func ptr(s string) *string { return &s }
+func intPtr(v int) *int    { return &v }

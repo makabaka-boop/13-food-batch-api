@@ -1,18 +1,22 @@
 package store
+
 import (
 	"context"
 	"database/sql"
 	_ "embed"
 	"fmt"
-	"strings"
 	"foodbatch/internal/model"
 	_ "github.com/go-sql-driver/mysql" // mysql driver (production)
 	_ "modernc.org/sqlite"
+	"strings"
 )
+
 //go:embed schema_mysql.sql
 var schemaMySQL string
+
 //go:embed schema_sqlite.sql
 var schemaSQLite string
+
 type DBTX interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
@@ -23,6 +27,7 @@ type Store struct {
 	q      DBTX
 	driver string
 }
+
 func New(ctx context.Context, driver, dsn string, maxOpen, maxIdle int) (*Store, error) {
 	st, err := Open(driver, dsn, maxOpen, maxIdle)
 	if err != nil {
@@ -190,9 +195,11 @@ func scanBatch(sc func(...any) error) (*model.Batch, error) {
 	}
 	return &b, nil
 }
+
 const batchDetailCols = "b.id, b.product_id, b.batch_no, b.location_id, b.supplier_id, b.quantity, " +
 	"b.production_date, b.expiry_date, b.created_at, b.updated_at, b.deleted_at, " +
 	"p.code, p.name, c.name, l.name, su.name"
+
 func scanBatchDetail(sc func(...any) error) (*model.BatchDetail, error) {
 	var d model.BatchDetail
 	var sid sql.NullInt64
@@ -222,11 +229,47 @@ func scanAudit(sc func(...any) error) (*model.AuditLog, error) {
 	var a model.AuditLog
 	return &a, sc(&a.ID, &a.EntityType, &a.EntityID, &a.Action, &a.Field, &a.OldValue, &a.NewValue, &a.Operator, &a.CreatedAt)
 }
+
+const supplierReturnCols = "id, return_no, external_return_no, supplier_id, batch_id, quantity, reason, expired_note, operator, status, created_at, updated_at, confirmed_at, cancelled_at"
+
+func scanSupplierReturn(sc func(...any) error) (*model.SupplierReturn, error) {
+	var r model.SupplierReturn
+	var confirmed, cancelled sql.NullString
+	if err := sc(&r.ID, &r.ReturnNo, &r.ExternalReturnNo, &r.SupplierID, &r.BatchID, &r.Quantity,
+		&r.Reason, &r.ExpiredNote, &r.Operator, &r.Status, &r.CreatedAt, &r.UpdatedAt, &confirmed, &cancelled); err != nil {
+		return nil, err
+	}
+	if confirmed.Valid {
+		r.ConfirmedAt = &confirmed.String
+	}
+	if cancelled.Valid {
+		r.CancelledAt = &cancelled.String
+	}
+	return &r, nil
+}
+func scanSupplierReturnDetail(sc func(...any) error) (*model.SupplierReturnDetail, error) {
+	var d model.SupplierReturnDetail
+	var confirmed, cancelled sql.NullString
+	if err := sc(&d.ID, &d.ReturnNo, &d.ExternalReturnNo, &d.SupplierID, &d.BatchID, &d.Quantity,
+		&d.Reason, &d.ExpiredNote, &d.Operator, &d.Status, &d.CreatedAt, &d.UpdatedAt, &confirmed, &cancelled,
+		&d.SupplierName, &d.BatchNo, &d.ProductID, &d.ProductCode, &d.ProductName); err != nil {
+		return nil, err
+	}
+	if confirmed.Valid {
+		d.ConfirmedAt = &confirmed.String
+	}
+	if cancelled.Valid {
+		d.CancelledAt = &cancelled.String
+	}
+	return &d, nil
+}
+
 const batchFrom = "batches b " +
 	"LEFT JOIN products p ON p.id=b.product_id " +
 	"LEFT JOIN categories c ON c.id=p.category_id " +
 	"LEFT JOIN locations l ON l.id=b.location_id " +
 	"LEFT JOIN suppliers su ON su.id=b.supplier_id"
+
 func (s *Store) CreateCategory(ctx context.Context, c *model.Category) error {
 	res, err := s.q.ExecContext(ctx, "INSERT INTO categories (name, description, created_at, updated_at, deleted_at) VALUES (?,?,?,?,NULL)", c.Name, c.Description, c.CreatedAt, c.UpdatedAt)
 	return setID(res, err, &c.ID)
@@ -329,6 +372,9 @@ func (s *Store) CreateBatch(ctx context.Context, b *model.Batch) error {
 }
 func (s *Store) GetBatch(ctx context.Context, id int64) (*model.Batch, error) {
 	return scanBatch(s.q.QueryRowContext(ctx, "SELECT id, product_id, batch_no, location_id, supplier_id, quantity, production_date, expiry_date, created_at, updated_at, deleted_at FROM batches WHERE id=? AND deleted_at IS NULL", id).Scan)
+}
+func (s *Store) GetBatchForUpdate(ctx context.Context, id int64) (*model.Batch, error) {
+	return scanBatch(s.q.QueryRowContext(ctx, "SELECT id, product_id, batch_no, location_id, supplier_id, quantity, production_date, expiry_date, created_at, updated_at, deleted_at FROM batches WHERE id=? AND deleted_at IS NULL"+s.lockSuffix(), id).Scan)
 }
 func (s *Store) BatchNoExists(ctx context.Context, productID int64, batchNo string, excludeID int64) (bool, error) {
 	return existsCount(s.q.QueryRowContext(ctx, "SELECT COUNT(*) FROM batches WHERE product_id=? AND batch_no=? AND deleted_at IS NULL AND id<>?", productID, batchNo, excludeID).Scan)
@@ -521,6 +567,119 @@ func (s *Store) ListAudit(ctx context.Context, entityType string, entityID int64
 			return nil, err
 		}
 		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+func (s *Store) CreateSupplierReturn(ctx context.Context, r *model.SupplierReturn) error {
+	res, err := s.q.ExecContext(ctx, "INSERT INTO supplier_returns (return_no, external_return_no, supplier_id, batch_id, quantity, reason, expired_note, operator, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+		r.ReturnNo, r.ExternalReturnNo, r.SupplierID, r.BatchID, r.Quantity, r.Reason, r.ExpiredNote, r.Operator, r.Status, r.CreatedAt, r.UpdatedAt)
+	return setID(res, err, &r.ID)
+}
+func (s *Store) SupplierReturnExternalNoExists(ctx context.Context, externalNo string, excludeID int64) (bool, error) {
+	return existsCount(s.q.QueryRowContext(ctx, "SELECT COUNT(*) FROM supplier_returns WHERE external_return_no=? AND id<>?", externalNo, excludeID).Scan)
+}
+func (s *Store) GetSupplierReturn(ctx context.Context, id int64) (*model.SupplierReturnDetail, error) {
+	cols := "r." + strings.ReplaceAll(supplierReturnCols, ", ", ", r.")
+	q := "SELECT " + cols + ", su.name, b.batch_no, b.product_id, p.code, p.name FROM supplier_returns r " +
+		"JOIN suppliers su ON su.id=r.supplier_id JOIN batches b ON b.id=r.batch_id JOIN products p ON p.id=b.product_id WHERE r.id=?"
+	return scanSupplierReturnDetail(s.q.QueryRowContext(ctx, q, id).Scan)
+}
+func (s *Store) GetSupplierReturnForUpdate(ctx context.Context, id int64) (*model.SupplierReturn, error) {
+	return scanSupplierReturn(s.q.QueryRowContext(ctx, "SELECT "+supplierReturnCols+" FROM supplier_returns WHERE id=?"+s.lockSuffix(), id).Scan)
+}
+func (s *Store) UpdateSupplierReturn(ctx context.Context, r *model.SupplierReturn) error {
+	res, err := s.q.ExecContext(ctx, "UPDATE supplier_returns SET external_return_no=?, supplier_id=?, batch_id=?, quantity=?, reason=?, expired_note=?, operator=?, updated_at=? WHERE id=? AND status=?",
+		r.ExternalReturnNo, r.SupplierID, r.BatchID, r.Quantity, r.Reason, r.ExpiredNote, r.Operator, r.UpdatedAt, r.ID, model.SupplierReturnPending)
+	return assertOne(res, err, "supplier_return")
+}
+func (s *Store) UpdateSupplierReturnStatus(ctx context.Context, id int64, status model.SupplierReturnStatus, ts string) error {
+	column := "confirmed_at"
+	if status == model.SupplierReturnCancelled {
+		column = "cancelled_at"
+	} else if status != model.SupplierReturnConfirmed {
+		return model.ErrConflict("invalid supplier return status")
+	}
+	res, err := s.q.ExecContext(ctx, "UPDATE supplier_returns SET status=?, "+column+"=?, updated_at=? WHERE id=? AND status=?", status, ts, ts, id, model.SupplierReturnPending)
+	return assertOne(res, err, "supplier_return")
+}
+func (s *Store) ListSupplierReturns(ctx context.Context, f model.SupplierReturnFilter) ([]*model.SupplierReturnDetail, int64, error) {
+	f.PageQuery = normalizePage(f.PageQuery)
+	where, args := "1=1", []any{}
+	if kw := strings.TrimSpace(f.Keyword); kw != "" {
+		where += " AND (r.return_no LIKE ? OR r.external_return_no LIKE ? OR b.batch_no LIKE ?)"
+		args = append(args, "%"+kw+"%", "%"+kw+"%", "%"+kw+"%")
+	}
+	if f.SupplierID != nil {
+		where += " AND r.supplier_id=?"
+		args = append(args, *f.SupplierID)
+	}
+	if f.BatchID != nil {
+		where += " AND r.batch_id=?"
+		args = append(args, *f.BatchID)
+	}
+	if f.Status != "" {
+		where += " AND r.status=?"
+		args = append(args, f.Status)
+	}
+	if f.DateFrom != "" {
+		where += " AND r.created_at>=?"
+		args = append(args, f.DateFrom)
+	}
+	if f.DateTo != "" {
+		where += " AND r.created_at<=?"
+		args = append(args, f.DateTo)
+	}
+	from := "supplier_returns r JOIN suppliers su ON su.id=r.supplier_id JOIN batches b ON b.id=r.batch_id JOIN products p ON p.id=b.product_id"
+	var total int64
+	if err := s.q.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+from+" WHERE "+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	dataArgs := append(append([]any{}, args...), f.PageSize, f.Offset())
+	cols := "r." + strings.ReplaceAll(supplierReturnCols, ", ", ", r.")
+	rows, err := s.q.QueryContext(ctx, "SELECT "+cols+", su.name, b.batch_no, b.product_id, p.code, p.name FROM "+from+" WHERE "+where+" ORDER BY r.id DESC LIMIT ? OFFSET ?", dataArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]*model.SupplierReturnDetail, 0)
+	for rows.Next() {
+		r, err := scanSupplierReturnDetail(rows.Scan)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, r)
+	}
+	return out, total, rows.Err()
+}
+func (s *Store) SupplierReturnRanking(ctx context.Context, from, to string, limit int) ([]*model.SupplierReturnRank, error) {
+	q := "SELECT su.id, su.name, COALESCE(SUM(r.quantity),0), COUNT(r.id) FROM suppliers su " +
+		"JOIN supplier_returns r ON r.supplier_id=su.id AND r.status=?"
+	args := []any{model.SupplierReturnConfirmed}
+	if from != "" {
+		q += " AND r.confirmed_at>=?"
+		args = append(args, from)
+	}
+	if to != "" {
+		q += " AND r.confirmed_at<=?"
+		args = append(args, to)
+	}
+	q += " WHERE su.deleted_at IS NULL GROUP BY su.id, su.name ORDER BY SUM(r.quantity) DESC, su.id ASC"
+	if limit > 0 {
+		q += " LIMIT ?"
+		args = append(args, limit)
+	}
+	rows, err := s.q.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]*model.SupplierReturnRank, 0)
+	for rows.Next() {
+		var r model.SupplierReturnRank
+		if err := rows.Scan(&r.SupplierID, &r.SupplierName, &r.ReturnQuantity, &r.ReturnCount); err != nil {
+			return nil, err
+		}
+		out = append(out, &r)
 	}
 	return out, rows.Err()
 }
