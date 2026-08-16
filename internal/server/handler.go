@@ -1,13 +1,16 @@
 package server
+
 import (
 	"context"
-	"net/http"
 	"foodbatch/internal/model"
 	"foodbatch/internal/service"
+	"net/http"
 )
+
 type Handler struct {
 	svc *service.Service
 }
+
 func NewHandler(svc *service.Service) *Handler { return &Handler{svc: svc} }
 func createHandler[In any, Out any](fn func(context.Context, In, string) (Out, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -183,6 +186,42 @@ func (h *Handler) ListFlows(w http.ResponseWriter, r *http.Request) {
 	}
 	writePaged(w, items, total, page, size)
 }
+func (h *Handler) ListSupplierReturns(w http.ResponseWriter, r *http.Request) {
+	page, size := parsePage(r)
+	q := r.URL.Query()
+	items, total, err := h.svc.ListSupplierReturns(r.Context(), model.SupplierReturnFilter{
+		PageQuery:  model.PageQuery{Page: page, PageSize: size},
+		Keyword:    q.Get("keyword"),
+		SupplierID: queryInt64Ptr(r, "supplier_id"),
+		BatchID:    queryInt64Ptr(r, "batch_id"),
+		Status:     model.SupplierReturnStatus(q.Get("status")),
+		DateFrom:   q.Get("date_from"),
+		DateTo:     q.Get("date_to"),
+	})
+	if err != nil {
+		writeError(w, logger, err)
+		return
+	}
+	writePaged(w, items, total, page, size)
+}
+func (h *Handler) ConfirmSupplierReturn(w http.ResponseWriter, r *http.Request) {
+	h.supplierReturnAction(w, r, h.svc.ConfirmSupplierReturn)
+}
+func (h *Handler) CancelSupplierReturn(w http.ResponseWriter, r *http.Request) {
+	h.supplierReturnAction(w, r, h.svc.CancelSupplierReturn)
+}
+func (h *Handler) supplierReturnAction(w http.ResponseWriter, r *http.Request, fn func(context.Context, int64, string) (*model.SupplierReturnDetail, error)) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	result, err := fn(r.Context(), id, operator(r))
+	if err != nil {
+		writeError(w, logger, err)
+		return
+	}
+	writeOK(w, result)
+}
 func (h *Handler) ListAudit(w http.ResponseWriter, r *http.Request) {
 	entityType := r.URL.Query().Get("entity_type")
 	entityID := queryInt64Ptr(r, "entity_id")
@@ -230,6 +269,14 @@ func (h *Handler) ReportCategorySummary(w http.ResponseWriter, r *http.Request) 
 }
 func (h *Handler) ReportSupplierRanking(w http.ResponseWriter, r *http.Request) {
 	items, err := h.svc.SupplierRanking(r.Context(), r.URL.Query().Get("from"), r.URL.Query().Get("to"), queryInt(r, "limit", 10))
+	if err != nil {
+		writeError(w, logger, err)
+		return
+	}
+	writeOK(w, items)
+}
+func (h *Handler) ReportSupplierReturnRanking(w http.ResponseWriter, r *http.Request) {
+	items, err := h.svc.SupplierReturnRanking(r.Context(), r.URL.Query().Get("from"), r.URL.Query().Get("to"), queryInt(r, "limit", 10))
 	if err != nil {
 		writeError(w, logger, err)
 		return

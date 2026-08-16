@@ -1,6 +1,9 @@
 package model
+
 import "strings"
+
 type Unit string
+
 const (
 	UnitPiece  Unit = "个"
 	UnitBox    Unit = "箱"
@@ -11,7 +14,9 @@ const (
 	UnitGram   Unit = "克"
 	UnitLiter  Unit = "升"
 )
+
 var AllowedUnits = []Unit{UnitPiece, UnitBox, UnitBottle, UnitBag, UnitPack, UnitKg, UnitGram, UnitLiter}
+
 func IsValidUnit(u Unit) bool {
 	for _, a := range AllowedUnits {
 		if a == u {
@@ -20,30 +25,41 @@ func IsValidUnit(u Unit) bool {
 	}
 	return false
 }
+
 type FlowType string
+
 const (
-	FlowInbound   FlowType = "inbound"    // 入库
-	FlowOutbound  FlowType = "outbound"   // 出库
-	FlowSpoilage  FlowType = "spoilage"   // 报损
-	FlowAdjustIn  FlowType = "adjust_in"  // 盘盈
-	FlowAdjustOut FlowType = "adjust_out" // 盘亏
+	FlowInbound        FlowType = "inbound"    // 入库
+	FlowOutbound       FlowType = "outbound"   // 出库
+	FlowSpoilage       FlowType = "spoilage"   // 报损
+	FlowAdjustIn       FlowType = "adjust_in"  // 盘盈
+	FlowAdjustOut      FlowType = "adjust_out" // 盘亏
+	FlowSupplierReturn FlowType = "supplier_return"
 )
+
 func (f FlowType) IsOutflow() bool {
-	return f == FlowOutbound || f == FlowSpoilage || f == FlowAdjustOut
+	return f == FlowOutbound || f == FlowSpoilage || f == FlowAdjustOut || f == FlowSupplierReturn
 }
+
 type BatchStatus string
+
 const (
 	StatusNormal   BatchStatus = "normal"   // 有库存且未临期
 	StatusExpiring BatchStatus = "expiring" // 有库存且7日内到期
 	StatusExpired  BatchStatus = "expired"  // 有库存且已过期
 	StatusDepleted BatchStatus = "depleted" // 已清空
 )
+
 type AuditAction string
+
 const (
-	AuditCreate AuditAction = "create"
-	AuditUpdate AuditAction = "update"
-	AuditDelete AuditAction = "delete"
+	AuditCreate  AuditAction = "create"
+	AuditUpdate  AuditAction = "update"
+	AuditDelete  AuditAction = "delete"
+	AuditConfirm AuditAction = "confirm"
+	AuditCancel  AuditAction = "cancel"
 )
+
 type Category struct {
 	ID          int64   `json:"id"`
 	Name        string  `json:"name"`
@@ -141,6 +157,72 @@ type SupplierRank struct {
 	InboundQuantity int64  `json:"inbound_quantity"`
 	InboundCount    int64  `json:"inbound_count"`
 }
+type SupplierReturnStatus string
+
+const (
+	SupplierReturnPending   SupplierReturnStatus = "pending"
+	SupplierReturnConfirmed SupplierReturnStatus = "confirmed"
+	SupplierReturnCancelled SupplierReturnStatus = "cancelled"
+)
+
+type SupplierReturn struct {
+	ID               int64                `json:"id"`
+	ReturnNo         string               `json:"return_no"`
+	ExternalReturnNo string               `json:"external_return_no"`
+	SupplierID       int64                `json:"supplier_id"`
+	BatchID          int64                `json:"batch_id"`
+	Quantity         int                  `json:"quantity"`
+	Reason           string               `json:"reason"`
+	ExpiredNote      string               `json:"expired_note"`
+	Operator         string               `json:"operator"`
+	Status           SupplierReturnStatus `json:"status"`
+	CreatedAt        string               `json:"created_at"`
+	UpdatedAt        string               `json:"updated_at"`
+	ConfirmedAt      *string              `json:"confirmed_at,omitempty"`
+	CancelledAt      *string              `json:"cancelled_at,omitempty"`
+}
+type SupplierReturnDetail struct {
+	SupplierReturn
+	SupplierName string `json:"supplier_name"`
+	BatchNo      string `json:"batch_no"`
+	ProductID    int64  `json:"product_id"`
+	ProductCode  string `json:"product_code"`
+	ProductName  string `json:"product_name"`
+}
+type CreateSupplierReturnInput struct {
+	ExternalReturnNo string `json:"external_return_no"`
+	SupplierID       int64  `json:"supplier_id"`
+	BatchID          int64  `json:"batch_id"`
+	Quantity         int    `json:"quantity"`
+	Reason           string `json:"reason"`
+	ExpiredNote      string `json:"expired_note"`
+	Operator         string `json:"operator"`
+}
+type UpdateSupplierReturnInput struct {
+	ExternalReturnNo *string `json:"external_return_no,omitempty"`
+	SupplierID       *int64  `json:"supplier_id,omitempty"`
+	BatchID          *int64  `json:"batch_id,omitempty"`
+	Quantity         *int    `json:"quantity,omitempty"`
+	Reason           *string `json:"reason,omitempty"`
+	ExpiredNote      *string `json:"expired_note,omitempty"`
+	Operator         *string `json:"operator,omitempty"`
+}
+type SupplierReturnFilter struct {
+	PageQuery
+	Keyword    string
+	SupplierID *int64
+	BatchID    *int64
+	Status     SupplierReturnStatus
+	DateFrom   string
+	DateTo     string
+}
+type SupplierReturnRank struct {
+	SupplierID     int64  `json:"supplier_id"`
+	SupplierName   string `json:"supplier_name"`
+	ReturnQuantity int64  `json:"return_quantity"`
+	ReturnCount    int64  `json:"return_count"`
+}
+
 func ComputeBatchStatus(qty int, expiry, today, todayPlus7 string) BatchStatus {
 	switch {
 	case qty <= 0:
@@ -153,6 +235,7 @@ func ComputeBatchStatus(qty int, expiry, today, todayPlus7 string) BatchStatus {
 		return StatusNormal
 	}
 }
+
 type CreateCategoryInput struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
@@ -254,12 +337,14 @@ type PageQuery struct {
 	Page     int // 1-based
 	PageSize int
 }
+
 func (p PageQuery) Offset() int {
 	if p.Page < 1 {
 		p.Page = 1
 	}
 	return (p.Page - 1) * p.PageSize
 }
+
 type ListResult[T any] struct {
 	Items []T   `json:"items"`
 	Total int64 `json:"total"`
@@ -292,20 +377,24 @@ type FlowFilter struct {
 	DateTo    string
 }
 type ErrorCode string
+
 const (
-	CodeInvalid           ErrorCode = "INVALID_INPUT"      // 400
-	CodeNotFound          ErrorCode = "NOT_FOUND"          // 404
-	CodeConflict          ErrorCode = "CONFLICT"           // 409
-	CodeInsufficientStock ErrorCode = "INSUFFICIENT_STOCK" // 409
-	CodeExpiredBatch      ErrorCode = "EXPIRED_BATCH"      // 409
-	CodeNotEmpty          ErrorCode = "NOT_EMPTY"          // 409
-	CodeInternal          ErrorCode = "INTERNAL_ERROR"     // 500
+	CodeInvalid           ErrorCode = "INVALID_INPUT"          // 400
+	CodeNotFound          ErrorCode = "NOT_FOUND"              // 404
+	CodeConflict          ErrorCode = "CONFLICT"               // 409
+	CodeInsufficientStock ErrorCode = "INSUFFICIENT_STOCK"     // 409
+	CodeExpiredBatch      ErrorCode = "EXPIRED_BATCH"          // 409
+	CodeNotEmpty          ErrorCode = "NOT_EMPTY"              // 409
+	CodeReturnLocked      ErrorCode = "SUPPLIER_RETURN_LOCKED" // 409
+	CodeInternal          ErrorCode = "INTERNAL_ERROR"         // 500
 )
+
 type BizError struct {
 	Code    ErrorCode
 	Message string
 	Details map[string]any
 }
+
 func (e *BizError) Error() string { return e.Message }
 func NewBizError(code ErrorCode, msg string, details map[string]any) *BizError {
 	return &BizError{Code: code, Message: msg, Details: details}
