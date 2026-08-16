@@ -358,3 +358,57 @@ func TestHealthAndMigration(t *testing.T) {
 	}
 }
 func ptr(s string) *string { return &s }
+
+// seedCountTaskRow inserts a preexisting inventory_count_tasks row with a
+// caller-chosen task_no, simulating data produced by a prior process run.
+func seedCountTaskRow(t *testing.T, st *store.Store, taskNo string, locID int64, status model.CountStatus) {
+	t.Helper()
+	task := &model.InventoryCountTask{TaskNo: taskNo, LocationID: locID, SnapshotAt: "2026-08-16 09:00:00",
+		Operator: "prev", Status: status, CreatedAt: "2026-08-16 09:00:00", UpdatedAt: "2026-08-16 09:00:00"}
+	mustNoErr(t, "seed count task "+taskNo, st.CreateCountTask(context.Background(), task))
+}
+
+// seedFlowRow inserts a preexisting flows row with a caller-chosen ref_no,
+// simulating flow numbers that share the global sequence counter with count
+// task numbers from a prior process run.
+func seedFlowRow(t *testing.T, st *store.Store, refNo string, batchID, prodID int64, ft model.FlowType) {
+	t.Helper()
+	f := &model.Flow{BatchID: batchID, ProductID: prodID, FlowType: ft, Quantity: 1, BalanceAfter: 1,
+		Reason: "prior run", Operator: "prev", RefNo: refNo, CreatedAt: "2026-08-16 09:00:00"}
+	mustNoErr(t, "seed flow "+refNo, st.CreateFlow(context.Background(), f))
+}
+
+// TestCreateInventoryCountSurvivesRestart reproduces the restart collision:
+// the task number is generated from an in-process counter that resets to zero
+// on restart, so a freshly started service collides with task numbers already
+// persisted by the previous run and fails with an internal error. The fix must
+// derive the next suffix from the database, tolerating gaps and suffixes shared
+// with other entity types (flow ref numbers).
+func TestCreateInventoryCountSurvivesRestart(t *testing.T) {
+	svc, st := newTestService(t)
+	ctx := context.Background()
+	_, supID, locID, prodID := seed(t, svc)
+	b := inbound(t, svc, prodID, locID, supID, "PREEXIST", "2026-08-01", "2026-09-01", 7)
+
+	// Preexisting identifiers from a prior run: count task suffixes 1 and 3
+	// (gap at 2), plus flow ref suffixes 2 and 5 sharing the global counter.
+	seedCountTaskRow(t, st, "COUNT-2026-08-16-1", locID, model.CountSubmitted)
+	seedCountTaskRow(t, st, "COUNT-2026-08-16-3", locID, model.CountSubmitted)
+	seedFlowRow(t, st, "IN-2026-08-16-2", b.ID, prodID, model.FlowInbound)
+	seedFlowRow(t, st, "OUT-2026-08-16-5", b.ID, prodID, model.FlowOutbound)
+
+	// Simulate a process restart: a fresh Service whose in-process sequence
+	// counter is reset to zero, pointing at the same persisted data.
+	restarted := New(st).WithClock(fixedNow)
+	task, err := restarted.CreateInventoryCount(ctx, model.CreateInventoryCountInput{LocationID: locID, Operator: "leader"})
+	mustNoErr(t, "create count after restart", err)
+	// Next suffix must be max(existing count suffixes)+1 = 4, not 1 (collision).
+	if task.TaskNo != "COUNT-2026-08-16-4" {
+		t.Fatalf("expected COUNT-2026-08-16-4 (max+1, skipping gap 2 and ignoring shared flow suffixes), got %s", task.TaskNo)
+	}
+	detail, err := restarted.GetInventoryCount(ctx, task.ID)
+	mustNoErr(t, "fetch new task", err)
+	if detail.Status != model.CountPending || len(detail.Items) != 1 || detail.Items[0].BookQuantity != 7 {
+		t.Fatalf("new task not persisted correctly: %+v", detail)
+	}
+}

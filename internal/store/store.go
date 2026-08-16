@@ -8,6 +8,7 @@ import (
 	"foodbatch/internal/model"
 	_ "github.com/go-sql-driver/mysql" // mysql driver (production)
 	_ "modernc.org/sqlite"
+	"strconv"
 	"strings"
 )
 
@@ -592,6 +593,35 @@ func (s *Store) CreateCountTask(ctx context.Context, task *model.InventoryCountT
 	res, err := s.q.ExecContext(ctx, "INSERT INTO inventory_count_tasks (task_no, location_id, snapshot_at, operator, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
 		task.TaskNo, task.LocationID, task.SnapshotAt, task.Operator, task.Status, task.CreatedAt, task.UpdatedAt)
 	return setID(res, err, &task.ID)
+}
+
+// NextCountTaskSeq returns the next sequence number for a count task created on
+// the given date, derived from the highest existing count task suffix for that
+// date so the task number survives process restarts. Existing suffixes may have
+// gaps or reflect a counter shared with flow ref numbers (which live in a
+// separate table and are not consulted here); malformed suffixes are ignored.
+func (s *Store) NextCountTaskSeq(ctx context.Context, date string) (int64, error) {
+	prefix := "COUNT-" + date + "-"
+	rows, err := s.q.QueryContext(ctx, "SELECT task_no FROM inventory_count_tasks WHERE task_no LIKE ?", prefix+"%")
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var maxSeq int64
+	for rows.Next() {
+		var no string
+		if err := rows.Scan(&no); err != nil {
+			return 0, err
+		}
+		n, perr := strconv.ParseInt(strings.TrimPrefix(no, prefix), 10, 64)
+		if perr != nil {
+			continue
+		}
+		if n > maxSeq {
+			maxSeq = n
+		}
+	}
+	return maxSeq + 1, rows.Err()
 }
 func (s *Store) CreateCountItem(ctx context.Context, item *model.InventoryCountItem) error {
 	res, err := s.q.ExecContext(ctx, "INSERT INTO inventory_count_items (task_id, batch_id, product_id, batch_no, book_quantity, actual_quantity, difference, remark, created_at, updated_at) VALUES (?,?,?,?,?,NULL,NULL,?,?,?)",

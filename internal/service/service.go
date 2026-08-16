@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"foodbatch/internal/model"
 	"foodbatch/internal/store"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -604,9 +605,14 @@ func (s *Service) CreateInventoryCount(ctx context.Context, in model.CreateInven
 		return nil, countNotFound(err, "location", in.LocationID)
 	}
 	now := s.nowDT()
-	task := &model.InventoryCountTask{TaskNo: s.newRefNo("COUNT"), LocationID: in.LocationID, SnapshotAt: now,
+	task := &model.InventoryCountTask{LocationID: in.LocationID, SnapshotAt: now,
 		Operator: in.Operator, Status: model.CountPending, CreatedAt: now, UpdatedAt: now}
-	err := s.store.InTx(ctx, func(tx *store.Store) error {
+	err := s.inTxWithRetry(ctx, func(tx *store.Store) error {
+		seq, err := tx.NextCountTaskSeq(ctx, s.todayStr())
+		if err != nil {
+			return err
+		}
+		task.TaskNo = fmt.Sprintf("COUNT-%s-%d", s.todayStr(), seq)
 		batches, err := tx.ListLocationBatches(ctx, in.LocationID)
 		if err != nil {
 			return err
@@ -627,6 +633,32 @@ func (s *Service) CreateInventoryCount(ctx context.Context, in model.CreateInven
 		return nil, err
 	}
 	return s.GetInventoryCount(ctx, task.ID)
+}
+
+// inTxWithRetry runs fn in a transaction, retrying the whole transaction when
+// the failure is a unique-constraint violation (e.g. two concurrent count task
+// creations racing on the derived task number). Each retry runs in a fresh
+// transaction so the sequence re-derivation observes committed inserts.
+func (s *Service) inTxWithRetry(ctx context.Context, fn func(*store.Store) error) error {
+	const maxAttempts = 5
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err = s.store.InTx(ctx, fn)
+		if err == nil || !isUniqueViolation(err) {
+			return err
+		}
+	}
+	return err
+}
+
+// isUniqueViolation reports whether err is a unique/primary-key constraint
+// violation across the supported drivers (SQLite and MySQL).
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "Duplicate entry")
 }
 func (s *Service) GetInventoryCount(ctx context.Context, id int64) (*model.InventoryCountDetail, error) {
 	d, err := s.store.GetCountDetail(ctx, id)
