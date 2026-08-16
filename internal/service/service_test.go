@@ -319,6 +319,16 @@ func TestSupplierReturnLifecycle(t *testing.T) {
 	if len(rank) != 1 || rank[0].SupplierID != supID || rank[0].ReturnQuantity != 4 || rank[0].ReturnCount != 1 {
 		t.Fatalf("return ranking mismatch: %+v", rank)
 	}
+	items, total, err := svc.ListSupplierReturns(ctx, model.SupplierReturnFilter{DateTo: "2026-08-16"})
+	mustNoErr(t, "list returns through date", err)
+	if total != 1 || len(items) != 1 || items[0].ID != r.ID {
+		t.Fatalf("date_to excluded same-day return: total=%d items=%+v", total, items)
+	}
+	rank, err = svc.SupplierReturnRanking(ctx, "", "2026-08-16", 10)
+	mustNoErr(t, "rank returns through date", err)
+	if len(rank) != 1 || rank[0].ReturnCount != 1 {
+		t.Fatalf("date_to excluded same-day confirmed return: %+v", rank)
+	}
 	_, err = svc.UpdateSupplierReturn(ctx, r.ID, model.UpdateSupplierReturnInput{Quantity: intPtr(2)}, "manager01")
 	mustErrCode(t, "update confirmed return", err, model.CodeReturnLocked)
 	_, err = svc.CancelSupplierReturn(ctx, r.ID, "manager01")
@@ -327,6 +337,28 @@ func TestSupplierReturnLifecycle(t *testing.T) {
 	mustNoErr(t, "return audits", err)
 	if len(audits) < 3 || audits[0].Action != string(model.AuditCreate) || audits[len(audits)-1].Action != string(model.AuditConfirm) {
 		t.Fatalf("return audit mismatch: %+v", audits)
+	}
+}
+func TestSupplierReturnNumberContinuesAfterServiceRestart(t *testing.T) {
+	svc, st := newTestService(t)
+	ctx := context.Background()
+	_, supID, locID, prodID := seed(t, svc)
+	batch := inbound(t, svc, prodID, locID, supID, "RET-RESTART", "2026-08-01", "2026-09-01", 10)
+	first, err := svc.CreateSupplierReturn(ctx, model.CreateSupplierReturnInput{
+		ExternalReturnNo: "EXT-RESTART-1", SupplierID: supID, BatchID: batch.ID, Quantity: 1, Reason: "第一次", Operator: "buyer01",
+	}, "")
+	mustNoErr(t, "create first supplier return", err)
+
+	restarted := New(st).WithClock(fixedNow)
+	second, err := restarted.CreateSupplierReturn(ctx, model.CreateSupplierReturnInput{
+		ExternalReturnNo: "EXT-RESTART-2", SupplierID: supID, BatchID: batch.ID, Quantity: 1, Reason: "重启后", Operator: "buyer01",
+	}, "")
+	mustNoErr(t, "create supplier return after restart", err)
+	var firstSequence, secondSequence int64
+	_, firstScanErr := fmt.Sscanf(first.ReturnNo, "SRET-2026-08-16-%d", &firstSequence)
+	_, secondScanErr := fmt.Sscanf(second.ReturnNo, "SRET-2026-08-16-%d", &secondSequence)
+	if firstScanErr != nil || secondScanErr != nil || secondSequence != firstSequence+1 {
+		t.Fatalf("unexpected supplier return numbers: first=%s second=%s", first.ReturnNo, second.ReturnNo)
 	}
 }
 func TestSupplierReturnValidationAndCancellation(t *testing.T) {

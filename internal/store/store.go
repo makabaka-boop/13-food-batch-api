@@ -8,7 +8,9 @@ import (
 	"foodbatch/internal/model"
 	_ "github.com/go-sql-driver/mysql" // mysql driver (production)
 	_ "modernc.org/sqlite"
+	"strconv"
 	"strings"
+	"time"
 )
 
 //go:embed schema_mysql.sql
@@ -575,6 +577,25 @@ func (s *Store) CreateSupplierReturn(ctx context.Context, r *model.SupplierRetur
 		r.ReturnNo, r.ExternalReturnNo, r.SupplierID, r.BatchID, r.Quantity, r.Reason, r.ExpiredNote, r.Operator, r.Status, r.CreatedAt, r.UpdatedAt)
 	return setID(res, err, &r.ID)
 }
+func (s *Store) MaxSupplierReturnSequence(ctx context.Context, prefix string) (int64, error) {
+	rows, err := s.q.QueryContext(ctx, "SELECT return_no FROM supplier_returns WHERE return_no LIKE ?", prefix+"%")
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var maxSequence int64
+	for rows.Next() {
+		var returnNo string
+		if err := rows.Scan(&returnNo); err != nil {
+			return 0, err
+		}
+		sequence, err := strconv.ParseInt(strings.TrimPrefix(returnNo, prefix), 10, 64)
+		if err == nil && sequence > maxSequence {
+			maxSequence = sequence
+		}
+	}
+	return maxSequence, rows.Err()
+}
 func (s *Store) SupplierReturnExternalNoExists(ctx context.Context, externalNo string, excludeID int64) (bool, error) {
 	return existsCount(s.q.QueryRowContext(ctx, "SELECT COUNT(*) FROM supplier_returns WHERE external_return_no=? AND id<>?", externalNo, excludeID).Scan)
 }
@@ -626,8 +647,13 @@ func (s *Store) ListSupplierReturns(ctx context.Context, f model.SupplierReturnF
 		args = append(args, f.DateFrom)
 	}
 	if f.DateTo != "" {
-		where += " AND r.created_at<=?"
-		args = append(args, f.DateTo)
+		if upper, ok := dateToExclusive(f.DateTo); ok {
+			where += " AND r.created_at<?"
+			args = append(args, upper)
+		} else {
+			where += " AND r.created_at<=?"
+			args = append(args, f.DateTo)
+		}
 	}
 	from := "supplier_returns r JOIN suppliers su ON su.id=r.supplier_id JOIN batches b ON b.id=r.batch_id JOIN products p ON p.id=b.product_id"
 	var total int64
@@ -660,8 +686,13 @@ func (s *Store) SupplierReturnRanking(ctx context.Context, from, to string, limi
 		args = append(args, from)
 	}
 	if to != "" {
-		q += " AND r.confirmed_at<=?"
-		args = append(args, to)
+		if upper, ok := dateToExclusive(to); ok {
+			q += " AND r.confirmed_at<?"
+			args = append(args, upper)
+		} else {
+			q += " AND r.confirmed_at<=?"
+			args = append(args, to)
+		}
 	}
 	q += " WHERE su.deleted_at IS NULL GROUP BY su.id, su.name ORDER BY SUM(r.quantity) DESC, su.id ASC"
 	if limit > 0 {
@@ -682,6 +713,13 @@ func (s *Store) SupplierReturnRanking(ctx context.Context, from, to string, limi
 		out = append(out, &r)
 	}
 	return out, rows.Err()
+}
+func dateToExclusive(value string) (string, bool) {
+	parsed, err := time.Parse("2006-01-02", strings.TrimSpace(value))
+	if err != nil {
+		return "", false
+	}
+	return parsed.AddDate(0, 0, 1).Format("2006-01-02"), true
 }
 func (s *Store) ExpiringSoon(ctx context.Context, today, upto string) ([]*model.BatchDetail, error) {
 	return s.reportBatches(ctx, "b.deleted_at IS NULL AND b.quantity>0 AND b.expiry_date>=? AND b.expiry_date<=? ORDER BY b.expiry_date ASC, b.id ASC", today, upto, today, upto)

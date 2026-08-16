@@ -26,6 +26,22 @@ func (s *Service) nowDT() string      { return s.now().Format("2006-01-02 15:04:
 func (s *Service) newRefNo(prefix string) string {
 	return fmt.Sprintf("%s-%s-%d", prefix, s.todayStr(), s.refSeq.Add(1))
 }
+func (s *Service) nextSupplierReturnNo(ctx context.Context, tx *store.Store) (string, error) {
+	prefix := fmt.Sprintf("SRET-%s-", s.todayStr())
+	databaseMax, err := tx.MaxSupplierReturnSequence(ctx, prefix)
+	if err != nil {
+		return "", err
+	}
+	for {
+		current := s.refSeq.Load()
+		if current >= databaseMax {
+			return fmt.Sprintf("%s%d", prefix, s.refSeq.Add(1)), nil
+		}
+		if s.refSeq.CompareAndSwap(current, databaseMax) {
+			return fmt.Sprintf("%s%d", prefix, s.refSeq.Add(1)), nil
+		}
+	}
+}
 func (s *Service) CreateCategory(ctx context.Context, in model.CreateCategoryInput, _ string) (*model.Category, error) {
 	if in.Name = model.Normalize(in.Name); in.Name == "" {
 		return nil, model.ErrInvalid("类别名称不能为空", nil)
@@ -600,7 +616,6 @@ func (s *Service) CreateSupplierReturn(ctx context.Context, in model.CreateSuppl
 		in.Operator = model.Normalize(actor)
 	}
 	r := &model.SupplierReturn{
-		ReturnNo:         s.newRefNo("SRET"),
 		ExternalReturnNo: model.Normalize(in.ExternalReturnNo),
 		SupplierID:       in.SupplierID,
 		BatchID:          in.BatchID,
@@ -623,6 +638,11 @@ func (s *Service) CreateSupplierReturn(ctx context.Context, in model.CreateSuppl
 		if exists {
 			return model.ErrConflict("外部退货单号已存在")
 		}
+		returnNo, err := s.nextSupplierReturnNo(ctx, tx)
+		if err != nil {
+			return err
+		}
+		r.ReturnNo = returnNo
 		if err := tx.CreateSupplierReturn(ctx, r); err != nil {
 			return err
 		}
